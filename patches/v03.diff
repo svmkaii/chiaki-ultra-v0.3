@@ -1,0 +1,581 @@
+--- a/lib/include/chiaki/feedbacksender.h
++++ b/lib/include/chiaki/feedbacksender.h
+@@ -45,12 +45,15 @@
+ 	ChiakiControllerState controller_state_history_prev;
+ 	ChiakiControllerState controller_state;
+ 	bool controller_state_changed;
++	uint64_t changed_at_us;
+ 	bool history_dirty;
+ 	ChiakiMutex state_mutex;
+ 	ChiakiCond state_cond;
+ } ChiakiFeedbackSender;
+ 
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_feedback_sender_init(ChiakiFeedbackSender *feedback_sender, ChiakiTakion *takion);
++// Local scheduling delay for the most recent changed state, or -1 if stale.
++CHIAKI_EXPORT int chiaki_feedback_last_wait_us(void);
+ CHIAKI_EXPORT void chiaki_feedback_sender_fini(ChiakiFeedbackSender *feedback_sender);
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_feedback_sender_set_controller_state(ChiakiFeedbackSender *feedback_sender, ChiakiControllerState *state);
+ 
+--- a/lib/src/feedbacksender.c
++++ b/lib/src/feedbacksender.c
+@@ -4,6 +4,20 @@
+ #include <chiaki/time.h>
+ 
+ #include <string.h>
++
++#ifdef _WIN32
++static volatile LONG feedback_delay = -1;
++static DECLSPEC_ALIGN(8) volatile LONG64 feedback_time = 0;
++#endif
++CHIAKI_EXPORT int chiaki_feedback_last_wait_us(void)
++{
++#ifdef _WIN32
++	const uint64_t t = InterlockedCompareExchange64(&feedback_time, 0, 0);
++	if(t && chiaki_time_now_monotonic_us() - t < 2000000)
++		return (int)InterlockedCompareExchange(&feedback_delay, 0, 0);
++#endif
++	return -1;
++}
+ 
+ #define FEEDBACK_STATE_TIMEOUT_MIN_MS 8 // minimum time to wait between sending 2 packets
+ #define FEEDBACK_STATE_TIMEOUT_MAX_MS 200 // maximum time to wait between sending 2 packets
+@@ -48,6 +62,7 @@
+ 	feedback_sender->history_packet_begin = 0;
+ 	feedback_sender->history_packet_len = 0;
+ 	feedback_sender->should_stop = false;
++	feedback_sender->changed_at_us = 0;
+ 	feedback_sender->controller_state_changed = false;
+ 	feedback_sender->history_dirty = false;
+ 	feedback_sender->history_last_size = 0;
+@@ -110,6 +125,8 @@
+ 	feedback_sender->controller_state = *state;
+ 	feedback_sender_record_history(feedback_sender, &feedback_sender->controller_state_history_prev, &feedback_sender->controller_state);
+ 	feedback_sender->controller_state_history_prev = feedback_sender->controller_state;
++	if(!feedback_sender->controller_state_changed)
++		feedback_sender->changed_at_us = chiaki_time_now_monotonic_us();
+ 	feedback_sender->controller_state_changed = true;
+ 
+ 	chiaki_mutex_unlock(&feedback_sender->state_mutex);
+@@ -245,6 +262,12 @@
+ {
+ 	ChiakiFeedbackSender *feedback_sender = user;
+ 	chiaki_thread_set_affinity(CHIAKI_THREAD_NAME_FEEDBACK);
++#ifdef _WIN32
++	// This short, event-driven thread sleeps between input changes.
++	if(GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL)
++		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
++	InterlockedExchange64(&feedback_time, 0);
++#endif
+ 
+ 	ChiakiErrorCode err = chiaki_mutex_lock(&feedback_sender->state_mutex);
+ 	if(err != CHIAKI_ERR_SUCCESS)
+@@ -291,7 +314,14 @@
+ 
+ 		if(feedback_sender->controller_state_changed)
+ 		{
+-			// TODO: FEEDBACK_STATE_TIMEOUT_MIN_MS
++#ifdef _WIN32
++			const uint64_t awake = chiaki_time_now_monotonic_us();
++			if(awake >= feedback_sender->changed_at_us && awake - feedback_sender->changed_at_us < 2000000)
++			{
++				InterlockedExchange(&feedback_delay, (LONG)(awake - feedback_sender->changed_at_us));
++				InterlockedExchange64(&feedback_time, (LONG64)awake);
++			}
++#endif
+ 			feedback_sender->controller_state_changed = false;
+ 			send_feedback_state = true;
+ 
+--- a/gui/include/qmlmainwindow.h
++++ b/gui/include/qmlmainwindow.h
+@@ -14,6 +14,7 @@
+ #include <QSet>
+ #include <QVariantMap>
+ namespace Ultra { struct Processor; }
++class UltraWake;
+ 
+ extern "C" {
+ #include <libavcodec/avcodec.h>
+@@ -479,6 +480,7 @@
+     pl_options renderparams_opts = {};
+     bool renderparams_changed = false;
+     const struct pl_hook *fsr_hook = nullptr;
++    UltraWake *ultraWake=nullptr;
+     std::unique_ptr<Ultra::Processor> ultra_processor;
+     QSet<int> ultra_consumed;
+     const struct pl_hook *fsrcnnx_hook_8 = nullptr;
+--- a/gui/src/main.cpp
++++ b/gui/src/main.cpp
+@@ -86,7 +86,7 @@
+ 	QGuiApplication::setOrganizationName("ChiakiUltra");
+ 	QGuiApplication::setApplicationName("ChiakiUltra");
+ 	QGuiApplication::setApplicationVersion(CHIAKI_VERSION);
+-	QGuiApplication::setApplicationDisplayName("Chiaki Ultra V0.2 — Performance Update");
++	QGuiApplication::setApplicationDisplayName("Chiaki Ultra V0.3");
+ #if defined(Q_OS_MACOS)
+ 	// Use a plain CAMetalLayer for Vulkan windows. Qt's own layer presents in step with each
+ 	// live resize, but our swapchain presents from the render thread, so every resize step
+--- a/gui/src/qmlbackend.cpp
++++ b/gui/src/qmlbackend.cpp
+@@ -1,5 +1,7 @@
+ #include "qmlbackend.h"
+ #include "ultra.h"
++#include <memory>
++#include <QPointer>
+ #include "qmlsettings.h"
+ #include "qmlmainwindow.h"
+ #include "streamsession.h"
+@@ -300,7 +302,11 @@
+     QObject *frame_obj = new QObject();
+     frame_thread = new QThread(frame_obj);
+     frame_thread->setObjectName("frame");
++#ifdef Q_OS_WIN
++    frame_thread->start(QThread::HighPriority);
++#else
+     frame_thread->start();
++#endif
+     frame_obj->moveToThread(frame_thread);
+ 
+     PsnConnectionWorker *worker = new PsnConnectionWorker;
+@@ -1122,7 +1128,45 @@
+         return;
+     }
+ 
+-    connect(session, &StreamSession::FfmpegFrameAvailable, frame_thread->parent(), [this, use_opengl_renderer]() {
++    // One pending delivery for direct mode, owned by this connection. The Qt
++    // event never points at a freed AVFrame, even on a session change.
++    struct UltraDelivery {
++        QMutex mutex;
++        ChiakiFfmpegFrame pending{};
++        int lost=0;
++        qint64 ready=0;
++        ~UltraDelivery() { av_frame_free(&pending.frame); }
++        bool put(ChiakiFfmpegFrame f,int drops,qint64 time) {
++            AVFrame *retire=nullptr;
++            bool notify;
++            {
++                QMutexLocker lock(&mutex);
++                notify=!pending.frame;
++                if (!notify) {
++                    retire=pending.frame;
++                    f.recovered |= pending.recovered;
++                    ++lost; ++Ultra::superseded;
++                }
++                pending=f; lost+=drops; ready=time;
++            }
++            av_frame_free(&retire);
++            return notify;
++        }
++        void deliver(QmlMainWindow *window) {
++            ChiakiFfmpegFrame f{};
++            int drops;
++            qint64 time;
++            {
++                QMutexLocker lock(&mutex);
++                std::swap(f,pending);
++                drops=lost; lost=0; time=ready;
++            }
++            if (f.frame) window->presentFrame(f,drops,time);
++        }
++    };
++    const auto delivery=std::make_shared<UltraDelivery>();
++    const QPointer<StreamSession> owner(session);
++    connect(session, &StreamSession::FfmpegFrameAvailable, frame_thread->parent(), [this, use_opengl_renderer,delivery,owner]() {
+         ChiakiFfmpegDecoder *decoder = session->GetFfmpegDecoder();
+         if (!decoder) {
+             qCCritical(chiakiGui) << "Session has no FFmpeg decoder";
+@@ -1165,9 +1209,14 @@
+ 
+         const qint64 delivery_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+         QmlMainWindow *target_window = window;
+-        QMetaObject::invokeMethod(target_window, [target_window, frame, frames_lost, delivery_us]() mutable {
+-            target_window->presentFrame(frame, frames_lost, delivery_us);
+-        });
++        Ultra::noteReady(frame.frame->pts,delivery_us);
++        // Buffered playback still receives every decoded frame in order.
++        const auto slot=Ultra::direct ? delivery : std::make_shared<UltraDelivery>();
++        if (slot->put(frame,frames_lost,delivery_us))
++            QMetaObject::invokeMethod(target_window, [target_window,slot,owner] {
++                if (owner && target_window->getBackend()->qmlSession()==owner.data())
++                    slot->deliver(target_window);
++            },Qt::QueuedConnection);
+     });
+ 
+     StreamSession *session_for_connections = session;
+--- a/gui/src/qmlmainwindow.cpp
++++ b/gui/src/qmlmainwindow.cpp
+@@ -69,6 +69,65 @@
+ #include <objc/runtime.h>
+ #endif
+ 
++#include <functional>
++#ifdef Q_OS_WIN
++#include <QWinEventNotifier>
++#endif
++
++// One deadline at a time, owned by the GUI thread. Neither the renderer nor
++// the input loop sleeps or spins. A timer failure falls back to Qt.
++class UltraWake final : public QObject {
++    std::function<void()> pending;
++    qint64 at=0;
++    quint64 generation=0;
++#ifdef Q_OS_WIN
++    HANDLE timer=nullptr;
++    QWinEventNotifier *watch=nullptr;
++#endif
++    void fire() {
++        if (!pending) return;
++        if (at-Ultra::now()>150) { program(); return; }
++        auto run=std::move(pending);
++        pending={};
++        run();
++    }
++    void program() {
++        const qint64 us=at-Ultra::now();
++        if (us<=0) { fire(); return; }
++#ifdef Q_OS_WIN
++        if (timer && watch && watch->isEnabled()) {
++            LARGE_INTEGER due;
++            due.QuadPart=-10*us;
++            if (SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)) return;
++        }
++#endif
++        QTimer::singleShot(int((us+999)/1000),Qt::PreciseTimer,this,[this,g=generation]{
++            if (g==generation) fire();
++        });
++    }
++public:
++    explicit UltraWake(QObject *parent):QObject(parent) {
++#ifdef Q_OS_WIN
++        timer=CreateWaitableTimerExW(nullptr,nullptr,0x2 /* HIGH_RESOLUTION */,
++                                     TIMER_MODIFY_STATE|SYNCHRONIZE);
++        if (timer) {
++            watch=new QWinEventNotifier(timer,this);
++            connect(watch,&QWinEventNotifier::activated,this,[this]{fire();});
++        }
++#endif
++    }
++    void arm(qint64 when,std::function<void()> f) {
++        ++generation; pending=std::move(f); at=when;
++        program();
++    }
++    ~UltraWake() override {
++#ifdef Q_OS_WIN
++        delete watch;
++        if (timer) { CancelWaitableTimer(timer); CloseHandle(timer); }
++#endif
++    }
++};
++
+ Q_LOGGING_CATEGORY(chiakiGui, "chiaki.gui", QtInfoMsg);
+ 
+ class TimedMutexLocker
+@@ -2777,16 +2836,22 @@
+     auto state=[](int x){return x<0 ? QStringLiteral("N/A") : x ? QStringLiteral("oui") : QStringLiteral("non");};
+     QMutexLocker lock(&metadata);
+     const int filter = scaler.load();
++    const int sendWait=chiaki_feedback_last_wait_us();
+     QStringList rows;
+     rows << QString("Flux  %1    Décodé  %2    Écran  %3 Hz").arg(val(fpsIn),val(fpsDec),
+                    screen()?QString::number(screen()->refreshRate(),'f',1):QStringLiteral("N/A"))
+          << QString("Sortie  %1 réelles + %2 générées/s").arg(val(fpsReal),val(fpsGenerated))
+          << QString("Génération ×2  %1    %2").arg(generationStatus(),ms(genUs))
+          << QString("Vidéo locale  ·  arrivée → soumission  %1").arg(ms(realPathUs))
+-         << QString("RTT  N/A    Gigue vidéo  %1").arg(ms(jitter))
++         << QString("P95  ·  vidéo compressée → soumission  %1").arg(ms(pipelineP95))
++         << QString("P95  ·  transfert Qt  %1    rendu local  %2").arg(ms(guiP95),ms(localP95))
++         << QString("P95  ·  écart au demi-intervalle  %1").arg(ms(offsetP95))
++         << QString("Gigue vidéo  %1    Tampon plein  %2").arg(ms(jitter),val(drained))
++         << QString("Remplacées avant Qt  %1    Prédictions omises  %2").arg(val(superseded),val(missed))
+          << QString("FFmpeg  %1    Rendu CPU  %2").arg(ms(decodeUs),ms(renderUs))
+          << QString("GPU  %1    Passes FSR  %2").arg(ms(gpuUs),ms(upscaleUs))
+          << QString("File  %1    Réserve  %2").arg(direct ? "direct" : val(queue),direct ? "—" : val(pendingFrameOverflowEnabled() ? limit() : 0))
++         << QString("Attente avant envoi manette  %1").arg(ms(sendWait))
+          << QString("Entrée locale  %1    SDL  %2/s").arg(ms(now()-lastInput>2000000 ? -1 : inputUs.load()),val(pollRate))
+          << (sw ? QString("%1 × %2   →   %3 × %4").arg(sw.load()).arg(sh.load()).arg(dw.load()).arg(dh.load()) : QStringLiteral("Image  N/A"))
+          << QString("%1    %2").arg(Ultra::renderer,decoder)
+@@ -2796,6 +2861,9 @@
+          << QString("%1   ·   dédiée  %2").arg(gpu,state(dedicated));
+     return {{"lines",rows},{"fps",fpsOut.load()},{"fpsReal",fpsReal.load()},
+         {"fpsGenerated",fpsGenerated.load()},{"generationUs",genUs.load()},{"realSubmitUs",realPathUs.load()},{"generationStatus",generationStatus()},{"in",fpsIn.load()},{"decoded",fpsDec.load()},
++        {"pipelineP95Us",pipelineP95.load()},{"guiP95Us",guiP95.load()},{"localP95Us",localP95.load()},
++        {"midpointP95Us",offsetP95.load()},{"feedbackWaitUs",sendWait},{"decoderPressure",drained.load()},
++        {"guiReplaced",superseded.load()},{"skippedPrediction",missed.load()},
+         {"jitterUs",jitter.load()},{"gpuUs",gpuUs.load()},{"fsrUs",upscaleUs.load()},
+         {"decodeUs",decodeUs.load()},{"renderUs",renderUs.load()},{"pollRate",pollRate.load()},
+         {"zeroCopy",zeroCopy.load()},{"algorithm",scaler.load()},{"inputUs",now()-lastInput>2000000?-1:inputUs.load()}};
+@@ -2869,9 +2937,9 @@
+     QString profile = settings->GetCurrentProfile();
+     qCCritical(chiakiGui) << "Current Profile: " << profile;
+     if(profile.isEmpty())
+-        QGuiApplication::setApplicationDisplayName("Chiaki Ultra V0.2");
++        QGuiApplication::setApplicationDisplayName("Chiaki Ultra V0.3");
+     else
+-        QGuiApplication::setApplicationDisplayName(QString("Chiaki Ultra V0.2 · %1").arg(profile));
++        QGuiApplication::setApplicationDisplayName(QString("Chiaki Ultra V0.3 · %1").arg(profile));
+     this->setTitle(QGuiApplication::applicationDisplayName());
+ }
+ 
+@@ -3028,7 +3096,12 @@
+         }
+         if (!startup_warmup_frame_active)
+             startup_first_real_frame_queued_pending_visibility.storeRelease(1);
+-        scheduleUpdate(false, UpdateRequestReason::PendingFrame);
++        // The real frame has already crossed to the GUI thread. Avoid a
++        // second event-loop turn unless Qt needs to sync its scene graph.
++        const bool fast = Ultra::active && !startup_warmup_frame_active &&
++            render_backend==RenderBackend::Vulkan && Ultra::requestedMode==VK_PRESENT_MODE_IMMEDIATE_KHR &&
++            !quick_need_sync.loadAcquire();
++        scheduleUpdate(fast, UpdateRequestReason::PendingFrame);
+         return;
+     }
+ 
+@@ -4776,6 +4849,7 @@
+ 
+ void QmlMainWindow::init(Settings *settings, bool exit_app_on_stream_exit)
+ {
++    ultraWake=new UltraWake(this);
+     ultra_processor = std::make_unique<Ultra::Processor>();
+     bypass_frame_queue = settings->GetDirectFrameMapping();
+     Ultra::configure({}, true);
+@@ -7620,7 +7694,9 @@
+         Ultra::renderUs = int(Ultra::now()-render_call_begin_us);
+         Ultra::queue = bypass_frame_queue ? 0 : snapshotQueueDepth();
+     }
+-    if (fg.wake) {
++    const bool preciseMidpoint=fg.wake && generator.predictive &&
++        Ultra::requestedMode==VK_PRESENT_MODE_IMMEDIATE_KHR && !vulkan_deferred_swap_enabled;
++    if (fg.wake && !preciseMidpoint) {
+         const auto stamp=generator.pts;
+         const int version=generator.version;
+         // FIFO at 120 Hz already waits for the next refresh. Queue the
+@@ -7634,18 +7710,50 @@
+         // bring the next request forward. Keep immediate mode evenly paced.
+         const qint64 blocked=predict && (fifo120 || mailbox120)
+             ? qBound(qint64(0),render_call_begin_us-generator.arrival,qint64(5000)) : 0;
+-        const qint64 lead=blocked+(fifo120 ? 3500 : mailbox120 ? 2200 : computeLead);
++        // FIFO already paces the two submissions at 120 Hz. Dispatch
++        // prediction early enough to cover the next swapchain acquisition.
++        // Never advance the real frame of interpolated playback this way.
++        const qint64 lead=blocked+(fifo120 ? (predict ? 6800 : 3500) : mailbox120 ? 2200 : computeLead);
+         const int delayMs=int(qMax<qint64>(0,fg.wake-Ultra::now()-lead+500)/1000);
+         QTimer::singleShot(delayMs,Qt::PreciseTimer,this,[this,stamp,version,predict] {
+             if (Ultra::active && Ultra::cfg.framegen && Ultra::revision==version &&
+                 Ultra::pendingEndpoint==stamp &&
+-                (predict ? Ultra::newestVideoPts<=stamp : Ultra::lastPts!=stamp)) {
++                (predict ? !Ultra::waitingForReal(stamp) : Ultra::lastPts!=stamp)) {
+                 Ultra::requestedEndpoint=stamp;
+                 scheduleUpdate(true,UpdateRequestReason::PendingFrame);
+             }
+         });
+     }
+     close_started_frame(true);
++    if (preciseMidpoint) {
++        const auto stamp=generator.pts;
++        const int version=generator.version;
++        auto &timing=Ultra::timingFor(stamp);
++        const qint64 real=timing.submittedAt;
++        qint64 at=fg.wake-Ultra::leadUs.load();
++        if (timing.stamp==stamp && real>=render_call_begin_us) {
++            // Use the actual real submission as the clock. Cap compensation
++            // so that a late real frame never delays the following real frame.
++            const auto target=fg.wake+qMin(qint64(1500),real-render_call_begin_us);
++            timing.target=target;
++            at=target-Ultra::leadUs.load();
++        }
++        QMetaObject::invokeMethod(this,[this,stamp,version,at] {
++            if (!Ultra::active || Ultra::revision!=version || Ultra::pendingEndpoint!=stamp) return;
++            ultraWake->arm(at,[this,stamp,version] {
++                if (!Ultra::active || !Ultra::cfg.framegen || Ultra::revision!=version ||
++                    Ultra::pendingEndpoint!=stamp) return;
++                if (Ultra::waitingForReal(stamp)) {
++                    ++Ultra::missed;
++                    return;
++                }
++                Ultra::requestedEndpoint=stamp;
++                scheduleUpdate(true,UpdateRequestReason::PendingFrame);
++            });
++        },Qt::QueuedConnection);
++    }
++
++
+ 
+     if (startup_video_visible_refresh_pending.loadAcquire() != 0) {
+         loading_transition_complete.storeRelease(1);
+--- a/gui/src/streamsession.cpp
++++ b/gui/src/streamsession.cpp
+@@ -447,6 +447,7 @@
+ 		chiaki_log_sniffer_fini(&sniffer);
+ 		ffmpeg_decoder->log = GetChiakiLog();
+ 		Ultra::maxFps = connect_info.video_profile.max_fps;
++		ffmpeg_decoder->on_sample = [](int64_t pts, uint64_t us) { Ultra::noteSample(pts,us); };
+ 		ffmpeg_decoder->observe = [](uint64_t us, bool complete, bool dropped) {
+ 			// Sum send/receive call durations until the next decoded output.
+ 			// Decoder mutex serializes these callbacks, including EAGAIN paths.
+--- a/lib/include/chiaki/ffmpegdecoder.h
++++ b/lib/include/chiaki/ffmpegdecoder.h
+@@ -42,6 +42,10 @@
+ 	void *frame_available_cb_user;
+ 	// Accumulate API call time under the existing decoder mutex.
+ 	uint64_t decode_cost_us;
++	void (*on_sample)(int64_t pts, uint64_t entered_us);
++	bool wake_queued;
++	AVFrame *spare;
++	AVFrame *pressure_frame;
+ 	void (*observe)(uint64_t duration_us, bool completed, bool dropped);
+ 	int32_t frames_lost;
+ 	bool frame_recovered;
+--- a/lib/src/ffmpegdecoder.c
++++ b/lib/src/ffmpegdecoder.c
+@@ -38,6 +38,10 @@
+ 	decoder->frame_available_cb = frame_available_cb;
+ 	decoder->frame_available_cb_user = frame_available_cb_user;
+ 	decoder->observe = NULL;
++	decoder->on_sample = NULL;
++	decoder->wake_queued = false;
++	decoder->spare = NULL;
++	decoder->pressure_frame = NULL;
+ 	decoder->decode_cost_us = 0;
+ 	decoder->hdr_enabled = codec == CHIAKI_CODEC_H265_HDR;
+ 	decoder->frames_lost = 0;
+@@ -129,6 +133,8 @@
+ CHIAKI_EXPORT void chiaki_ffmpeg_decoder_fini(ChiakiFfmpegDecoder *decoder)
+ {
+ 	chiaki_mutex_lock(&decoder->mutex);
++	av_frame_free(&decoder->spare);
++	av_frame_free(&decoder->pressure_frame);
+ 	avcodec_free_context(&decoder->codec_context);
+ 	if(decoder->hw_device_ctx)
+ 		av_buffer_unref(&decoder->hw_device_ctx);
+@@ -138,11 +144,12 @@
+ 
+ CHIAKI_EXPORT bool chiaki_ffmpeg_decoder_video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
+ {
++	const uint64_t sample_entered_us = chiaki_time_now_monotonic_us();
+ 	ChiakiFfmpegDecoder *decoder = user;
+ 
+ 	chiaki_mutex_lock(&decoder->mutex);
+ 	decoder->frames_lost += frames_lost;
+-	decoder->frame_recovered = frame_recovered;
++	decoder->frame_recovered |= frame_recovered;
+ 	if(decoder->synthetic_last_sample_time_us)
+ 	{
+ 		double observed_duration_us = (double)(chiaki_time_now_monotonic_us() - decoder->synthetic_last_sample_time_us);
+@@ -203,6 +210,8 @@
+ 	packet->time_base = decoder->synthetic_time_base;
+ #endif
+ 	decoder->synthetic_packet_pts += synthetic_duration_pts;
++	if(decoder->on_sample)
++		decoder->on_sample(packet->pts, sample_entered_us);
+ 	int r;
+ 	uint64_t wall;
+ send_packet:
+@@ -213,8 +222,10 @@
+ 	{
+ 		if(r == AVERROR(EAGAIN))
+ 		{
+-			CHIAKI_LOGW(decoder->log, "AVCodec internal buffer is full, dropping a decoded frame to push new packet");
+-			AVFrame *frame = av_frame_alloc();
++			// A burst can beat the worker. Reuse its empty scratch frame and
++			// keep only the latest output until the worker catches up.
++			AVFrame *frame = decoder->spare ? decoder->spare : av_frame_alloc();
++			decoder->spare = NULL;
+ 			if(!frame)
+ 			{
+ 				CHIAKI_LOGE(decoder->log, "Failed to alloc AVFrame");
+@@ -229,13 +240,19 @@
+ 					decoder->decode_cost_us = 0;
+ 				}
+ 			}
+-			av_frame_free(&frame);
+ 			if(r != 0)
+ 			{
++				av_frame_free(&frame);
+ 				CHIAKI_LOGE(decoder->log, "Failed to pull frame from full codec buffer");
+ 				goto hell;
+ 			}
+-			decoder->frames_lost++;
++			if(decoder->pressure_frame)
++			{
++				decoder->frames_lost++;
++				av_frame_unref(decoder->pressure_frame);
++				decoder->spare = decoder->pressure_frame;
++			}
++			decoder->pressure_frame = frame;
+ 			goto send_packet;
+ 		}
+ 		else
+@@ -247,8 +264,13 @@
+ 		}
+ 	}
+ 	av_packet_unref(packet);
+-	chiaki_mutex_unlock(&decoder->mutex);
+-	decoder->frame_available_cb(decoder, decoder->frame_available_cb_user);
++	// Only the async viewer opts into coalescing. A pull clears the
++	// flag under this same lock, so the final wake cannot be missed.
++	bool wake = !decoder->wake_queued;
++	decoder->wake_queued = decoder->on_sample != NULL;
++	chiaki_mutex_unlock(&decoder->mutex);
++	if(wake)
++		decoder->frame_available_cb(decoder, decoder->frame_available_cb_user);
+ 	return true;
+ hell:
+ 	av_packet_unref(packet);
+@@ -260,28 +282,19 @@
+ {
+ 	chiaki_mutex_lock(&decoder->mutex);
+ 	double synthetic_duration = decoder->synthetic_frame_duration_us / 1000000.0;
+-	// always try to pull as much as possible and return only the very last frame
+-	AVFrame *frame_last = NULL;
+-	AVFrame *frame = NULL;
++	decoder->wake_queued = false;
++	AVFrame *frame = decoder->pressure_frame;
++	decoder->pressure_frame = NULL;
+ 	while(true)
+ 	{
+-		AVFrame *next_frame;
+-		if(frame_last)
+-		{
+-			av_frame_unref(frame_last);
+-			next_frame = frame_last;
+-		}
+-		else
+-		{
+-			next_frame = av_frame_alloc();
+-			if(!next_frame)
+-				break;
+-		}
+-		frame_last = frame;
+-		frame = next_frame;
++		AVFrame *next = decoder->spare ? decoder->spare : av_frame_alloc();
++		decoder->spare = NULL;
++		if(!next)
++			break;
+ 		uint64_t wall = chiaki_time_now_monotonic_us();
+-		int r = avcodec_receive_frame(decoder->codec_context, frame);
+-		if(decoder->observe) {
++		int r = avcodec_receive_frame(decoder->codec_context, next);
++		if(decoder->observe)
++		{
+ 			decoder->decode_cost_us += chiaki_time_now_monotonic_us()-wall;
+ 			if(!r) {
+ 				decoder->observe(decoder->decode_cost_us, true, false);
+@@ -292,10 +305,17 @@
+ 		{
+ 			if(r != AVERROR(EAGAIN))
+ 				CHIAKI_LOGE(decoder->log, "Decoding with FFMPEG failed");
+-			av_frame_free(&frame);
+-			frame = frame_last;
++			av_frame_unref(next);
++			decoder->spare = next;
+ 			break;
+ 		}
++		if(frame)
++		{
++			av_frame_unref(frame);
++			decoder->spare = frame;
++			decoder->frames_lost++;
++		}
++		frame = next;
+ 	}
+ 	*frames_lost = decoder->frames_lost;
+ 	bool recovered = false;

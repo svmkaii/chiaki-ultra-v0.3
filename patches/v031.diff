@@ -1,0 +1,938 @@
+--- a/lib/include/chiaki/frameprocessor.h
++++ b/lib/include/chiaki/frameprocessor.h
+@@ -59,7 +59,7 @@
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_put_unit(ChiakiFrameProcessor *frame_processor, ChiakiTakionAVPacket *packet);
+ 
+ /**
+- * @param frame unless CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FAILED returned, will receive a pointer into the internal buffer of frame_processor.
++ * @param frame on SUCCESS or FEC_SUCCESS, will receive a pointer into the internal buffer of frame_processor.
+  * MUST NOT be used after the next call to this frame processor!
+  */
+ CHIAKI_EXPORT ChiakiFrameProcessorFlushResult chiaki_frame_processor_flush(ChiakiFrameProcessor *frame_processor, uint8_t **frame, size_t *frame_size);
+--- a/lib/include/chiaki/takion.h
++++ b/lib/include/chiaki/takion.h
+@@ -155,8 +155,9 @@
+ 	ChiakiReorderQueue data_queue;
+ 	ChiakiReorderQueue video_queue;
+ 	bool video_queue_initialized;
+-	int64_t video_queue_head_wait_start_us;
+-	uint64_t video_queue_head_wait_seq_num;
++	int64_t video_queue_deadline_us;
++	// Only accessed by the receive thread. Counts distinct dispatched units.
++	uint16_t video_base, video_index, video_units, video_parity, video_delivered;
+ 	ChiakiTakionSendBuffer send_buffer;
+ 	/**
+ 	 * send_buffer only exists from the end of the handshake until the receive loop ends.
+--- a/lib/include/chiaki/videoreceiver.h
++++ b/lib/include/chiaki/videoreceiver.h
+@@ -34,6 +34,8 @@
+ 	int32_t frames_lost;
+ 	int32_t frames_lost_total;
+ 	int32_t frames_complete, jitter_us;
++	uint64_t last_loss_report_ms, last_refresh_ms;
++	bool frame_allocated;
+ 	uint64_t last_complete_us, last_spacing_us;
+ 	int32_t reference_frames[16];
+ 	ChiakiBitstream bitstream;
+--- a/lib/src/ffmpegdecoder.c
++++ b/lib/src/ffmpegdecoder.c
+@@ -317,7 +317,17 @@
+ 		}
+ 		frame = next;
+ 	}
+-	*frames_lost = decoder->frames_lost;
++	// Never present an image that FFmpeg explicitly marks damaged. Keep
++	// the previous clean image on screen and account for the drop on the
++	// next successful delivery. The packet PTS gap also invalidates motion.
++	if(frame && ((frame->flags & AV_FRAME_FLAG_CORRUPT) ||
++			(frame->decode_error_flags & (FF_DECODE_ERROR_INVALID_BITSTREAM |
++			 FF_DECODE_ERROR_MISSING_REFERENCE | FF_DECODE_ERROR_CONCEALMENT_ACTIVE))))
++	{
++		av_frame_free(&frame);
++		decoder->frames_lost++;
++	}
++	*frames_lost = frame ? decoder->frames_lost : 0;
+ 	bool recovered = false;
+ 	if(frame && decoder->frame_recovered)
+ 	{
+@@ -325,7 +335,8 @@
+ 		decoder->frame_recovered = false;
+ 		frame->decode_error_flags |= 1;
+ 	}
+-	decoder->frames_lost = 0;
++	if(frame)
++		decoder->frames_lost = 0;
+ 	AVRational pkt_timebase = decoder->codec_context->pkt_timebase;
+ 	AVRational ctx_timebase = decoder->codec_context->time_base;
+ 	AVRational framerate = decoder->codec_context->framerate;
+--- a/lib/src/frameprocessor.c
++++ b/lib/src/frameprocessor.c
+@@ -66,17 +66,15 @@
+ 
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_alloc_frame(ChiakiFrameProcessor *frame_processor, ChiakiTakionAVPacket *packet)
+ {
+-	if(packet->units_in_frame_total < packet->units_in_frame_fec)
+-	{
+-		CHIAKI_LOGE(frame_processor->log, "Packet has units_in_frame_total < units_in_frame_fec");
++	if(packet->units_in_frame_total <= packet->units_in_frame_fec)
++	{
++		CHIAKI_LOGE(frame_processor->log, "Packet has no source units");
+ 		return CHIAKI_ERR_INVALID_DATA;
+ 	}
+ 
+ 	frame_processor->flushed = false;
+ 	frame_processor->units_source_expected = packet->units_in_frame_total - packet->units_in_frame_fec;
+ 	frame_processor->units_fec_expected = packet->units_in_frame_fec;
+-	if(frame_processor->units_fec_expected < 1)
+-		frame_processor->units_fec_expected = 1;
+ 
+ 	frame_processor->buf_size_per_unit = packet->data_size;
+ 	if(packet->is_video && packet->unit_index < frame_processor->units_source_expected)
+@@ -247,7 +245,7 @@
+ 	else
+ 	{
+ 		err = CHIAKI_ERR_SUCCESS;
+-		CHIAKI_LOGI(frame_processor->log, "FEC successful");
++		// Validate the regenerated sizes before calling this a success.
+ 
+ 		// restore unit sizes
+ 		for(size_t i=0; i<frame_processor->units_source_expected; i++)
+@@ -255,15 +253,17 @@
+ 			ChiakiFrameUnit *slot = frame_processor->unit_slots + i;
+ 			uint8_t *buf_ptr = frame_processor->frame_buf + frame_processor->buf_stride_per_unit * i;
+ 			uint16_t padding = ntohs(*((chiaki_unaligned_uint16_t *)buf_ptr));
+-			if(padding >= frame_processor->buf_size_per_unit)
++			if((size_t)padding + 2 > frame_processor->buf_size_per_unit)
+ 			{
+ 				CHIAKI_LOGE(frame_processor->log, "Padding in unit (%#x) is larger or equals to the whole unit size (%#llx)",
+ 							(unsigned int)padding, frame_processor->buf_size_per_unit);
+-				chiaki_log_hexdump(frame_processor->log, CHIAKI_LOG_DEBUG, buf_ptr, 0x50);
+-				continue;
++				err = CHIAKI_ERR_FEC_FAILED;
++				break;
+ 			}
+ 			slot->data_size = frame_processor->buf_size_per_unit - padding;
+ 		}
++		if(err == CHIAKI_ERR_SUCCESS)
++			CHIAKI_LOGI(frame_processor->log, "FEC successful");
+ 	}
+ 
+ 	free(erasures);
+@@ -272,6 +272,8 @@
+ 
+ CHIAKI_EXPORT ChiakiFrameProcessorFlushResult chiaki_frame_processor_flush(ChiakiFrameProcessor *frame_processor, uint8_t **frame, size_t *frame_size)
+ {
++	*frame = NULL;
++	*frame_size = 0;
+ 	if(frame_processor->units_source_expected == 0 || frame_processor->flushed)
+ 		return CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FAILED;
+ 
+@@ -282,34 +284,34 @@
+ 	ChiakiFrameProcessorFlushResult result = CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_SUCCESS;
+ 	if(frame_processor->units_source_received < frame_processor->units_source_expected)
+ 	{
++		// Incomplete beyond the protection budget: do not run the matrix
++		// decoder or concatenate a partial bitstream on the receive thread.
++		if(!chiaki_frame_processor_flush_possible(frame_processor))
++			return CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED;
+ 		ChiakiErrorCode err = chiaki_frame_processor_fec(frame_processor);
+ 		if(err == CHIAKI_ERR_SUCCESS)
+ 			result = CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_SUCCESS;
+ 		else
+-			result = CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED;
+-	}
+-
++			return CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED;
++	}
++
++	frame_processor->flushed = true;
+ 	size_t cur = 0;
+ 	for(size_t i=0; i<frame_processor->units_source_expected; i++)
+ 	{
+ 		ChiakiFrameUnit *unit = frame_processor->unit_slots + i;
+-		if(!unit->data_size)
+-		{
+-			CHIAKI_LOGW(frame_processor->log, "Missing unit %#llx", (unsigned long long)i);
+-			continue;
+-		}
+ 		if(unit->data_size < 2)
+-		{
+-			CHIAKI_LOGE(frame_processor->log, "Saved unit has size < 2");
+-			chiaki_log_hexdump(frame_processor->log, CHIAKI_LOG_VERBOSE, frame_processor->frame_buf + i*frame_processor->buf_size_per_unit, 0x50);
+-			continue;
+-		}
++			return CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED;
+ 		size_t part_size = unit->data_size - 2;
+ 		uint8_t *buf_ptr = frame_processor->frame_buf + i*frame_processor->buf_stride_per_unit;
+ 		memmove(frame_processor->frame_buf + cur, buf_ptr + 2, part_size);
+ 		cur += part_size;
+ 	}
+ 
++	if(!cur)
++		return CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED;
++	// Compaction moves the end of the bitstream, including after repair.
++	memset(frame_processor->frame_buf + cur, 0, CHIAKI_VIDEO_BUFFER_PADDING_SIZE);
+ 	chiaki_stream_stats_frame(&frame_processor->stream_stats, (uint64_t)cur);
+ 
+ 	*frame = frame_processor->frame_buf;
+--- a/lib/src/reorderqueue.c
++++ b/lib/src/reorderqueue.c
+@@ -34,7 +34,7 @@
+ #define REORDER_QUEUE_INIT(bits) \
+ static bool seq_num_##bits##_gt(uint64_t a, uint64_t b) { return chiaki_seq_num_##bits##_gt((ChiakiSeqNum##bits)a, (ChiakiSeqNum##bits)b); } \
+ static bool seq_num_##bits##_lt(uint64_t a, uint64_t b) { return chiaki_seq_num_##bits##_lt((ChiakiSeqNum##bits)a, (ChiakiSeqNum##bits)b); } \
+-static uint64_t seq_num_##bits##_add(uint64_t a, uint64_t b) { return (uint64_t)((ChiakiSeqNum##bits)a + (ChiakiSeqNum##bits)b); } \
++static uint64_t seq_num_##bits##_add(uint64_t a, uint64_t b) { return (ChiakiSeqNum##bits)(a + b); } \
+ \
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_reorder_queue_init_##bits(ChiakiReorderQueue *queue, size_t size_exp, ChiakiSeqNum##bits seq_num_start) \
+ { \
+--- a/lib/src/takion.c
++++ b/lib/src/takion.c
+@@ -3,6 +3,7 @@
+ #include "chiaki/feedback.h"
+ #include <chiaki/takion.h>
+ #include <chiaki/congestioncontrol.h>
++#include <chiaki/fec.h>
+ #include <chiaki/random.h>
+ #include <chiaki/gkcrypt.h>
+ #include <chiaki/time.h>
+@@ -43,8 +44,9 @@
+ #define TAKION_INBOUND_STREAMS 0x64
+ 
+ #define TAKION_REORDER_QUEUE_SIZE_EXP 4 // => 16 entries
+-#define TAKION_AV_VIDEO_REORDER_QUEUE_SIZE_EXP 6 // => 64 entries
++#define TAKION_AV_VIDEO_REORDER_QUEUE_SIZE_EXP 9 // fit a complete video frame, including FEC
+ #define TAKION_AV_REORDER_TIMEOUT_US 16000 // ~1 frame at 60fps
++#define TAKION_AV_DISCONTINUITY_US 4000 // two or more entire frames missing
+ 
+ #define TAKION_POSTPONE_PACKETS_SIZE 32
+ 
+@@ -165,6 +167,7 @@
+ 	uint8_t *buf;
+ 	size_t buf_size;
+ 	ChiakiTakionAVPacket packet;
++	int64_t queued_us;
+ } TakionAVPacketEntry;
+ 
+ typedef struct chiaki_takion_postponed_packet_t
+@@ -189,6 +192,19 @@
+ static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uint8_t *buf, size_t buf_size);
+ static ChiakiErrorCode takion_read_extra_sock_messages(ChiakiTakion *takion);
+ 
++// Allow the OS to absorb a short Wi-Fi burst while a large frame is decoded.
++// This does not change Takion's advertised receive window or add a playout delay.
++static int takion_set_receive_buffer(ChiakiTakion *takion)
++{
++#ifdef _WIN32
++	const int burst = 512 * 1024;
++	if(setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const char *)&burst, sizeof(burst)) == 0)
++		return 0;
++#endif
++	const int fallback = takion->a_rwnd;
++	return setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&fallback, sizeof(fallback));
++}
++
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, ChiakiTakionConnectInfo *info, chiaki_socket_t *sock)
+ {
+ 	ChiakiErrorCode ret = CHIAKI_ERR_SUCCESS;
+@@ -261,8 +277,7 @@
+ 			CHIAKI_LOGE(takion->log, "Takion had problem reading extra messages from socket using PSN Connection with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+ 			goto error_sock;
+ 		}
+-		const int rcvbuf_val = takion->a_rwnd;
+-		int r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_val, sizeof(rcvbuf_val));
++		int r = takion_set_receive_buffer(takion);
+ 		if(r < 0)
+ 		{
+ 			CHIAKI_LOGE(takion->log, "Takion failed to setsockopt SO_RCVBUF: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+@@ -349,8 +364,7 @@
+ 			ret = CHIAKI_ERR_NETWORK;
+ 			goto error_pipe;
+ 		}
+-		const int rcvbuf_val = takion->a_rwnd;
+-		int r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_val, sizeof(rcvbuf_val));
++		int r = takion_set_receive_buffer(takion);
+ 		if(r < 0)
+ 		{
+ 			CHIAKI_LOGE(takion->log, "Takion failed to setsockopt SO_RCVBUF: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+@@ -970,128 +984,169 @@
+ 	free(entry);
+ }
+ 
+-/**
+- * Pull and dispatch all in-order entries from the given AV queue.
+- * If the head packet is missing, wait up to TAKION_AV_REORDER_TIMEOUT_US before
+- * skipping it, then retry. This handles WiFi jitter without stalling on lost packets.
+- */
+-static void takion_av_queue_flush_with_timeout(ChiakiTakion *takion, ChiakiReorderQueue *queue,
+-		int64_t *head_wait_start_us, uint64_t *head_wait_seq_num)
+-{
+-	int64_t now = chiaki_time_now_monotonic_us();
+-	bool made_progress = true;
+-
+-	while(made_progress)
+-	{
+-		made_progress = false;
+-
+-		uint64_t seq_num;
++static void takion_video_dispatch(ChiakiTakion *t, ChiakiTakionAVPacket *p)
++{
++	const uint16_t base = (uint16_t)(p->packet_index - p->unit_index);
++	if(!t->video_delivered || t->video_index != p->frame_index || t->video_base != base
++			|| t->video_units != p->units_in_frame_total || t->video_parity != p->units_in_frame_fec)
++	{
++		t->video_index = p->frame_index;
++		t->video_base = base;
++		t->video_units = p->units_in_frame_total;
++		t->video_parity = p->units_in_frame_fec;
++		t->video_delivered = 0;
++	}
++	if(p->unit_index < t->video_units && p->data_size >= 2)
++		t->video_delivered++;
++	if(t->cb)
++	{
++		ChiakiTakionEvent event = { 0 };
++		event.type = CHIAKI_TAKION_EVENT_TYPE_AV;
++		event.av = p;
++		t->cb(&event, t->cb_user);
++	}
++}
++
++// The missing head may be redundant. Only count unique units whose packet
++// number, frame number and FEC layout agree. Never borrow parity from another
++// frame. The actual reconstruction and all payload checks stay in the receiver.
++static uint64_t takion_repairable_gap(ChiakiTakion *t, uint64_t gap, const ChiakiTakionAVPacket *first)
++{
++	ChiakiReorderQueue *q = &t->video_queue;
++	uint16_t offset = (uint16_t)(q->begin - t->video_base);
++	const bool active = t->video_delivered && offset < t->video_units;
++	if(active && t->video_units > t->video_parity && t->video_delivered >= t->video_units - t->video_parity)
++	{
++		// All source data is already available. Skip only this frame's tail.
++		uint64_t tail = t->video_units - offset;
++		return gap < tail ? gap : tail;
++	}
++
++	const uint16_t total = first->units_in_frame_total;
++	const uint16_t fec = first->units_in_frame_fec;
++	if(!fec || total <= fec || total > (1u << CHIAKI_FEC_WORDSIZE) || gap > fec)
++		return 0;
++	unsigned have = 0;
++	if(active)
++	{
++		if(first->frame_index != t->video_index || total != t->video_units || fec != t->video_parity)
++			return 0;
++		have = t->video_delivered;
++	}
++	else
++		offset = 0;
++	const unsigned needed = total - fec;
++	if(have + q->count - gap < needed)
++		return 0;
++	for(uint64_t i = gap; i < q->count && offset+i < total; ++i)
++	{
++		uint64_t seq;
++		void *ptr;
++		if(!chiaki_reorder_queue_peek(q, i, &seq, &ptr))
++			continue;
++		const ChiakiTakionAVPacket *p = &((TakionAVPacketEntry *)ptr)->packet;
++		if(p->frame_index != first->frame_index || p->packet_index != (uint16_t)seq
++				|| p->unit_index != offset+i || p->units_in_frame_total != total
++				|| p->units_in_frame_fec != fec || p->data_size < 2)
++			return 0;
++		if(++have >= needed)
++			return gap;
++	}
++	return 0;
++}
++
++static void takion_av_queues_flush_with_timeout(ChiakiTakion *t)
++{
++	if(!t->video_queue_initialized)
++		return;
++	ChiakiReorderQueue *q = &t->video_queue;
++	for(;;)
++	{
++		uint64_t seq;
+ 		TakionAVPacketEntry *entry;
+-		while(chiaki_reorder_queue_pull(queue, &seq_num, (void **)&entry))
+-		{
+-			made_progress = true;
+-			if(takion->cb)
+-			{
+-				ChiakiTakionEvent event = { 0 };
+-				event.type = CHIAKI_TAKION_EVENT_TYPE_AV;
+-				event.av = &entry->packet;
+-				takion->cb(&event, takion->cb_user);
+-			}
++		while(chiaki_reorder_queue_pull(q, &seq, (void **)&entry))
++		{
++			takion_video_dispatch(t, &entry->packet);
+ 			free(entry->buf);
+ 			free(entry);
+ 		}
+-
+-		if(made_progress)
+-			*head_wait_start_us = 0;
+-
+-		if(chiaki_reorder_queue_count(queue) == 0)
+-			break;
+-
+-		if(*head_wait_start_us != 0 && queue->begin != *head_wait_seq_num)
+-		{
+-			if(queue->seq_num_gt(queue->begin, *head_wait_seq_num))
++		t->video_queue_deadline_us = 0;
++		if(!q->count)
++			return;
++
++		// Each gap is aged from the first packet that proved it existed, not
++		// from the previous timeout. Multiple holes can share one deadline.
++		uint64_t gap = 0;
++		int64_t since = INT64_MAX;
++		TakionAVPacketEntry *first = NULL;
++		for(uint64_t i=1; i<q->count; ++i)
++		{
++			void *ptr;
++			if(!chiaki_reorder_queue_peek(q, i, &seq, &ptr))
++				continue;
++			entry = ptr;
++			if(!first) { first = entry; gap = i; }
++			if(entry->queued_us < since)
++				since = entry->queued_us;
++		}
++		if(!first)
++			return;
++		uint64_t skip = takion_repairable_gap(t, gap, &first->packet);
++		if(!skip)
++		{
++			// Several absent frames mean the next independently decodable
++			// picture is already late. Allow some reordering, but do not
++			// block that picture for another entire source period.
++			bool discontinuity = t->video_delivered && gap > first->packet.unit_index &&
++					chiaki_seq_num_16_gt(first->packet.frame_index, (uint16_t)(t->video_index + 2));
++			int64_t deadline = since + (discontinuity ? TAKION_AV_DISCONTINUITY_US : TAKION_AV_REORDER_TIMEOUT_US);
++			if((int64_t)chiaki_time_now_monotonic_us() < deadline)
+ 			{
+-				// The missing head advanced within the same loss burst. Keep the
+-				// original timeout budget but track the new missing sequence.
+-				*head_wait_seq_num = queue->begin;
++				t->video_queue_deadline_us = deadline;
++				return;
+ 			}
+-			else
+-			{
+-				// A genuinely new gap appeared; start a fresh timeout window.
+-				*head_wait_start_us = now;
+-				*head_wait_seq_num = queue->begin;
+-				break;
+-			}
+-		}
+-
+-		// Head slot is missing (packet lost or not yet arrived)
+-		if(*head_wait_start_us == 0)
+-		{
+-			*head_wait_start_us = now;
+-			*head_wait_seq_num = queue->begin;
+-			break;
+-		}
+-
+-		if(now - *head_wait_start_us <= TAKION_AV_REORDER_TIMEOUT_US)
+-			break;
+-
+-		// Timeout exceeded: skip directly to the first buffered packet so startup
+-		// and burst reordering only pay a single timeout.
+-		uint64_t skipped = 0;
+-		while(skipped < queue->count)
+-		{
+-			uint64_t seq_num_peek;
+-			void *entry_user;
+-			if(chiaki_reorder_queue_peek(queue, skipped, &seq_num_peek, &entry_user))
+-				break;
+-			skipped++;
+-		}
+-		if(skipped >= queue->count)
+-			break;
+-
+-		CHIAKI_LOGD(takion->log, "Takion AV reorder timeout: skipping %llu missing packet(s) before %#llx",
+-			(unsigned long long)skipped,
+-			(unsigned long long)queue->seq_num_add(queue->begin, skipped));
+-		queue->begin = queue->seq_num_add(queue->begin, skipped);
+-		queue->count -= skipped;
+-		*head_wait_start_us = 0;
+-		made_progress = true;
+-	}
+-}
+-
+-static void takion_av_queues_flush_with_timeout(ChiakiTakion *takion)
+-{
+-	if(takion->video_queue_initialized)
+-	{
+-		takion_av_queue_flush_with_timeout(takion, &takion->video_queue,
+-			&takion->video_queue_head_wait_start_us, &takion->video_queue_head_wait_seq_num);
+-	}
+-}
+-
+-static uint64_t takion_av_queues_next_timeout_ms(ChiakiTakion *takion)
+-{
+-	int64_t now = chiaki_time_now_monotonic_us();
+-	uint64_t timeout_ms = UINT64_MAX;
+-	int64_t *head_waits[] = {
+-		&takion->video_queue_head_wait_start_us,
+-	};
+-
+-	for(size_t i=0; i<sizeof(head_waits) / sizeof(head_waits[0]); i++)
+-	{
+-		int64_t head_wait_start_us = *head_waits[i];
+-		if(head_wait_start_us == 0)
+-			continue;
+-
+-		int64_t remaining_us = TAKION_AV_REORDER_TIMEOUT_US - (now - head_wait_start_us);
+-		if(remaining_us <= 0)
+-			return 0;
+-
+-		uint64_t candidate_timeout_ms = (uint64_t)((remaining_us + 999) / 1000);
+-		if(candidate_timeout_ms < timeout_ms)
+-			timeout_ms = candidate_timeout_ms;
+-	}
+-
+-	return timeout_ms;
++			skip = gap;
++			CHIAKI_LOGD(t->log, "Takion AV reorder timeout: skipping %llu missing packet(s) before %#llx",
++					(unsigned long long)skip, (unsigned long long)q->seq_num_add(q->begin, skip));
++		}
++		q->begin = q->seq_num_add(q->begin, skip);
++		q->count -= skip;
++	}
++}
++
++static uint64_t takion_av_queues_next_timeout_ms(ChiakiTakion *t)
++{
++	int64_t deadline = t->video_queue_deadline_us;
++	if(!deadline)
++		return UINT64_MAX;
++	int64_t remaining = deadline - (int64_t)chiaki_time_now_monotonic_us();
++	return remaining <= 0 ? 0 : (uint64_t)((remaining + 999) / 1000);
++}
++
++// On Windows the handshake's WSAEventSelect has already put this UDP
++// socket in nonblocking mode. Drain a bounded burst without creating a new
++// event per datagram. Return to the cancellable wait on an empty socket or
++// after 16 packets, even if traffic is continuous.
++static ChiakiErrorCode takion_recv_stream(ChiakiTakion *t, uint8_t *buf, size_t *size,
++		uint64_t timeout_ms, unsigned *remaining)
++{
++#ifdef _WIN32
++	if(*remaining)
++	{
++		int n = recv(t->sock, (char *)buf, (int)*size, 0);
++		if(n > 0)
++		{
++			--*remaining;
++			*size = (size_t)n;
++			return CHIAKI_ERR_SUCCESS;
++		}
++		if(n == 0 || WSAGetLastError() != WSAEWOULDBLOCK)
++			return CHIAKI_ERR_NETWORK;
++	}
++#endif
++	ChiakiErrorCode err = takion_recv(t, buf, size, timeout_ms);
++	*remaining = err == CHIAKI_ERR_SUCCESS ? 15 : 0;
++	return err;
+ }
+ 
+ static void *takion_thread_func(void *user)
+@@ -1100,8 +1155,9 @@
+ 	chiaki_thread_set_affinity(CHIAKI_THREAD_NAME_TAKION);
+ 
+ 	takion->video_queue_initialized = false;
+-	takion->video_queue_head_wait_start_us = 0;
+-	takion->video_queue_head_wait_seq_num = 0;
++	takion->video_queue_deadline_us = 0;
++	takion->video_delivered = 0;
++	takion->video_base = 0;
+ 
+ 	uint32_t seq_num_remote_initial;
+ 	if(takion_handshake(takion, &seq_num_remote_initial) != CHIAKI_ERR_SUCCESS)
+@@ -1128,6 +1184,7 @@
+ 	}
+ 
+ 	bool crypt_available = takion->gkcrypt_remote ? true : false;
++	unsigned burst_remaining = 0;
+ 
+ 	while(true)
+ 	{
+@@ -1181,7 +1238,7 @@
+ 			takion_av_queues_flush_with_timeout(takion);
+ 			continue;
+ 		}
+-		ChiakiErrorCode err = takion_recv(takion, buf, &received_size, recv_timeout_ms);
++		ChiakiErrorCode err = takion_recv_stream(takion, buf, &received_size, recv_timeout_ms, &burst_remaining);
+ 		if(err != CHIAKI_ERR_SUCCESS)
+ 		{
+ 			free(buf);
+@@ -1192,13 +1249,8 @@
+ 			}
+ 			break;
+ 		}
+-		uint8_t *resized_buf = realloc(buf, received_size);
+-		if(!resized_buf)
+-		{
+-			free(buf);
+-			continue;
+-		}
+-		takion_handle_packet(takion, resized_buf, received_size);
++		// Queued packets retain the original buffer until dispatch.
++		takion_handle_packet(takion, buf, received_size);
+ 	}
+ 
+ 	// Other threads (e.g. the heartbeat or an IDR request) may still send data, so stop them from using the send buffer first
+@@ -1711,8 +1763,6 @@
+ 	}
+ 	ChiakiReorderQueue *queue = &takion->video_queue;
+ 	bool *initialized = &takion->video_queue_initialized;
+-	int64_t *head_wait = &takion->video_queue_head_wait_start_us;
+-	uint64_t *head_wait_seq_num = &takion->video_queue_head_wait_seq_num;
+ 	size_t size_exp = TAKION_AV_VIDEO_REORDER_QUEUE_SIZE_EXP;
+ 
+ 	if(!*initialized)
+@@ -1736,10 +1786,19 @@
+ 		chiaki_reorder_queue_set_drop_strategy(queue, CHIAKI_REORDER_QUEUE_DROP_STRATEGY_BEGIN);
+ 		chiaki_reorder_queue_set_drop_cb(queue, takion_av_drop, takion);
+ 		*initialized = true;
+-		*head_wait = 0;
+-		*head_wait_seq_num = queue_begin;
+-	}
+-
++		takion->video_queue_deadline_us = 0;
++		takion->video_delivered = 0;
++		takion->video_base = queue_begin;
++	}
++
++	// In-order datagrams need neither a queue allocation nor a timeout check.
++	if(!queue->count && packet.packet_index == (uint16_t)queue->begin)
++	{
++		queue->begin = queue->seq_num_add(queue->begin, 1);
++		takion_video_dispatch(takion, &packet);
++		free(buf);
++		return;
++	}
+ 	TakionAVPacketEntry *entry = malloc(sizeof(TakionAVPacketEntry));
+ 	if(!entry)
+ 	{
+@@ -1750,9 +1809,10 @@
+ 	entry->buf = buf;
+ 	entry->buf_size = buf_size;
+ 	entry->packet = packet;
++	entry->queued_us = chiaki_time_now_monotonic_us();
+ 
+ 	chiaki_reorder_queue_push(queue, packet.packet_index, entry);
+-	takion_av_queue_flush_with_timeout(takion, queue, head_wait, head_wait_seq_num);
++	takion_av_queues_flush_with_timeout(takion);
+ }
+ 
+ static ChiakiErrorCode av_packet_parse(bool v12, ChiakiTakionAVPacket *packet, ChiakiKeyState *key_state, uint8_t *buf, size_t buf_size)
+--- a/lib/src/videoreceiver.c
++++ b/lib/src/videoreceiver.c
+@@ -9,7 +9,7 @@
+ 
+ // While waiting for a requested IDR frame, request it again this often, in case the request
+ // or the IDR frame itself was lost; otherwise the picture would stay frozen
+-#define VIDEO_IDR_RETRY_INTERVAL_MS 1000
++#define VIDEO_IDR_RETRY_INTERVAL_MS 250
+ 
+ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *video_receiver);
+ 
+@@ -56,6 +56,8 @@
+ 
+ 	video_receiver->frames_lost = 0;
+ 	video_receiver->frames_lost_total = 0;
++	video_receiver->frame_allocated = false;
++	video_receiver->last_loss_report_ms = video_receiver->last_refresh_ms = 0;
+ 	video_receiver->frames_complete = 0;
+ 	video_receiver->jitter_us = -1;
+ 	video_receiver->last_complete_us = video_receiver->last_spacing_us = 0;
+@@ -146,6 +148,40 @@
+ 	}
+ }
+ 
++// Record each missing frame once, including whole frames never passed to
++// the assembler. Keep the 16-bit subtraction local to the lost range.
++static void video_lost(ChiakiVideoReceiver *v, ChiakiSeqNum16 first, ChiakiSeqNum16 last)
++{
++	int32_t count = (uint16_t)(last - first) + 1;
++	chiaki_mutex_lock(&v->frames_lost_mutex);
++	v->frames_lost += count;
++	v->frames_lost_total += count;
++	chiaki_mutex_unlock(&v->frames_lost_mutex);
++
++	uint64_t now = chiaki_time_now_monotonic_ms();
++	// Avoid repeating overlapping reports for every rejected dependent frame.
++	if(!v->last_loss_report_ms || now - v->last_loss_report_ms >= 50)
++	{
++		v->last_loss_report_ms = now;
++		ChiakiSeqNum16 start = (ChiakiSeqNum16)(v->frame_index_prev_complete + 1);
++		stream_connection_send_corrupt_frame(&v->session->stream_connection, start, last);
++	}
++}
++
++// An actual broken prediction chain needs a clean reference. In the default
++// mode this is a hint, not a blocking wait: accept a usable P immediately.
++static void video_missing_reference(ChiakiVideoReceiver *v)
++{
++	uint64_t now = chiaki_time_now_monotonic_ms();
++	if(!v->session->connect_info.ps5 || chiaki_video_receiver_get_waiting_for_idr(v))
++		return;
++	if(v->last_refresh_ms && now - v->last_refresh_ms < VIDEO_IDR_RETRY_INTERVAL_MS)
++		return;
++	v->last_refresh_ms = now;
++	if(stream_connection_send_idr_request(&v->session->stream_connection) != CHIAKI_ERR_SUCCESS)
++		CHIAKI_LOGW(v->log, "Failed to request a clean reference frame");
++}
++
+ CHIAKI_EXPORT void chiaki_video_receiver_av_packet(ChiakiVideoReceiver *video_receiver, ChiakiTakionAVPacket *packet)
+ {
+ 	// old frame?
+@@ -158,31 +194,18 @@
+ 		return;
+ 	}
+ 
+-	// check adaptive stream index
+-	if(video_receiver->profile_cur < 0 || video_receiver->profile_cur != packet->adaptive_stream_index)
+-	{
+-		if(packet->adaptive_stream_index >= video_receiver->profiles_count)
+-		{
+-			CHIAKI_LOGE(video_receiver->log, "Packet has invalid adaptive stream index %u >= %u",
+-					(unsigned int)packet->adaptive_stream_index,
+-					(unsigned int)video_receiver->profiles_count);
+-			return;
+-		}
+-		video_receiver->profile_cur = packet->adaptive_stream_index;
+-
+-		ChiakiVideoProfile *profile = video_receiver->profiles + video_receiver->profile_cur;
+-		CHIAKI_LOGI(video_receiver->log, "Switched to profile %d, resolution: %ux%u", video_receiver->profile_cur, profile->width, profile->height);
+-		if(video_receiver->session->video_sample_cb)
+-			video_receiver->session->video_sample_cb(profile->header, profile->header_sz, 0, false, video_receiver->session->video_sample_cb_user);
+-		if(!chiaki_bitstream_header(&video_receiver->bitstream, profile->header, profile->header_sz))
+-			CHIAKI_LOGW(video_receiver->log, "Failed to parse video header");
++	if(packet->adaptive_stream_index >= video_receiver->profiles_count)
++	{
++		CHIAKI_LOGE(video_receiver->log, "Packet has invalid adaptive stream index %u >= %u",
++				(unsigned int)packet->adaptive_stream_index, (unsigned int)video_receiver->profiles_count);
++		return;
+ 	}
+ 
+ 	// next frame?
+ 	if(video_receiver->frame_index_cur < 0 ||
+ 		chiaki_seq_num_16_gt(frame_index, (ChiakiSeqNum16)video_receiver->frame_index_cur))
+ 	{
+-		if(video_receiver->packet_stats)
++		if(video_receiver->packet_stats && video_receiver->frame_allocated)
+ 			chiaki_frame_processor_report_packet_stats(&video_receiver->frame_processor, video_receiver->packet_stats);
+ 
+ 		// last frame not flushed yet?
+@@ -192,21 +215,38 @@
+ 		if(err != CHIAKI_ERR_SUCCESS)
+ 			CHIAKI_LOGW(video_receiver->log, "Video receiver could not flush frame.");
+ 
+-		ChiakiSeqNum16 next_frame_expected = (ChiakiSeqNum16)(video_receiver->frame_index_prev_complete + 1);
+-		if(chiaki_seq_num_16_gt(frame_index, next_frame_expected)
+-			&& !(frame_index == 1 && video_receiver->frame_index_cur < 0)) // ok for frame 1
+-		{
+-			CHIAKI_LOGW(video_receiver->log, "Detected missing or corrupt frame(s) from %d to %d", next_frame_expected, (int)frame_index);
+-			err = stream_connection_send_corrupt_frame(&video_receiver->session->stream_connection, next_frame_expected, frame_index - 1);
+-			if(err != CHIAKI_ERR_SUCCESS)
+-				CHIAKI_LOGW(video_receiver->log, "Error sending corrupt frame.");
++		ChiakiSeqNum16 next = (ChiakiSeqNum16)(video_receiver->frame_index_cur + 1);
++		if(video_receiver->frame_index_cur < 0)
++			video_receiver->frame_index_prev_complete = (uint16_t)(frame_index - 1);
++		else if(chiaki_seq_num_16_gt(frame_index, next))
++			video_lost(video_receiver, next, (ChiakiSeqNum16)(frame_index - 1));
++
++		// check adaptive stream index
++		if(video_receiver->profile_cur < 0 || video_receiver->profile_cur != packet->adaptive_stream_index)
++		{
++			memset(video_receiver->reference_frames, -1, sizeof(video_receiver->reference_frames));
++			video_receiver->profile_cur = packet->adaptive_stream_index;
++
++			ChiakiVideoProfile *profile = video_receiver->profiles + video_receiver->profile_cur;
++			CHIAKI_LOGI(video_receiver->log, "Switched to profile %d, resolution: %ux%u", video_receiver->profile_cur, profile->width, profile->height);
++			if(video_receiver->session->video_sample_cb)
++				video_receiver->session->video_sample_cb(profile->header, profile->header_sz, 0, false, video_receiver->session->video_sample_cb_user);
++			if(!chiaki_bitstream_header(&video_receiver->bitstream, profile->header, profile->header_sz))
++				CHIAKI_LOGW(video_receiver->log, "Failed to parse video header");
+ 		}
+ 
+ 		video_receiver->frame_index_cur = frame_index;
+ 		err = chiaki_frame_processor_alloc_frame(&video_receiver->frame_processor, packet);
+-		if(err != CHIAKI_ERR_SUCCESS)
++		video_receiver->frame_allocated = err == CHIAKI_ERR_SUCCESS;
++		if(!video_receiver->frame_allocated)
++		{
+ 			CHIAKI_LOGW(video_receiver->log, "Video receiver could not allocate frame for packet.");
+-	}
++			video_receiver->frame_index_prev = frame_index;
++			video_lost(video_receiver, frame_index, frame_index);
++		}
++	}
++	if(!video_receiver->frame_allocated || video_receiver->profile_cur != packet->adaptive_stream_index)
++		return;
+ 
+ 	err = chiaki_frame_processor_put_unit(&video_receiver->frame_processor, packet);
+ 	if(err != CHIAKI_ERR_SUCCESS)
+@@ -234,8 +274,7 @@
+ 	{
+ 		if (flush_result == CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED)
+ 		{
+-			ChiakiSeqNum16 next_frame_expected = (ChiakiSeqNum16)(video_receiver->frame_index_prev_complete + 1);
+-			stream_connection_send_corrupt_frame(&video_receiver->session->stream_connection, next_frame_expected, video_receiver->frame_index_cur);
++			// Optional strict recovery keeps the existing wait-for-IDR behaviour.
+ 			if(video_receiver->session->connect_info.enable_idr_on_fec_failure)
+ 			{
+ 				bool waiting_for_idr = chiaki_video_receiver_get_waiting_for_idr(video_receiver);
+@@ -265,74 +304,45 @@
+ 				event.video_fec_failure.idr_request_sent = idr_request_sent;
+ 				chiaki_session_send_event(video_receiver->session, &event);
+ 			}
+-		int32_t lost = video_receiver->frame_index_cur - next_frame_expected + 1;
+-		chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
+-		video_receiver->frames_lost += lost;
+-		video_receiver->frames_lost_total += lost;
+-		chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
++		}
++		video_lost(video_receiver, video_receiver->frame_index_cur, video_receiver->frame_index_cur);
+ 		video_receiver->frame_index_prev = video_receiver->frame_index_cur;
+-	}
+ 		CHIAKI_LOGW(video_receiver->log, "Failed to complete frame %d", (int)video_receiver->frame_index_cur);
+ 		return CHIAKI_ERR_UNKNOWN;
+ 	}
+ 
+-	bool succ = flush_result != CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED;
+-	bool recovered = false;
+-
+-	ChiakiBitstreamSlice slice;
+-	if(chiaki_bitstream_slice(&video_receiver->bitstream, frame, frame_size, &slice))
+-	{
+-		if(chiaki_video_receiver_get_waiting_for_idr(video_receiver))
+-		{
+-			if(slice.slice_type == CHIAKI_BITSTREAM_SLICE_I)
+-			{
+-				chiaki_video_receiver_set_waiting_for_idr(video_receiver, false);
+-				CHIAKI_LOGI(video_receiver->log, "Received IDR frame, resuming decode");
+-			}
+-			else
+-			{
+-				CHIAKI_LOGV(video_receiver->log, "Skipping P-frame %d while waiting for IDR", (int)video_receiver->frame_index_cur);
+-				video_receiver_retry_idr_request(video_receiver);
+-				video_receiver->frame_index_prev = video_receiver->frame_index_cur;
+-				return CHIAKI_ERR_SUCCESS;
+-			}
+-		}
+-
+-		if(slice.slice_type == CHIAKI_BITSTREAM_SLICE_P)
+-		{
+-			ChiakiSeqNum16 ref_frame_index = video_receiver->frame_index_cur - slice.reference_frame - 1;
+-			if(slice.reference_frame != 0xff && !have_ref_frame(video_receiver, ref_frame_index))
+-			{
+-				for(unsigned i=slice.reference_frame+1; i<16; i++)
+-				{
+-					ChiakiSeqNum16 ref_frame_index_new = video_receiver->frame_index_cur - i - 1;
+-					if(have_ref_frame(video_receiver, ref_frame_index_new))
+-					{
+-						if(chiaki_bitstream_slice_set_reference_frame(&video_receiver->bitstream, frame, frame_size, i))
+-						{
+-							recovered = true;
+-							CHIAKI_LOGW(video_receiver->log, "Missing reference frame %d for decoding frame %d -> changed to %d", (int)ref_frame_index, (int)video_receiver->frame_index_cur, (int)ref_frame_index_new);
+-						}
+-						break;
+-					}
+-				}
+-				if(!recovered)
+-				{
+-					succ = false;
+-					chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
+-					video_receiver->frames_lost++;
+-					video_receiver->frames_lost_total++;
+-					chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
+-					CHIAKI_LOGW(video_receiver->log, "Missing reference frame %d for decoding frame %d", (int)ref_frame_index, (int)video_receiver->frame_index_cur);
+-				}
+-			}
++	bool succ = true;
++	ChiakiBitstreamSlice slice = {0};
++	bool parsed = chiaki_bitstream_slice(&video_receiver->bitstream, frame, frame_size, &slice);
++	if(chiaki_video_receiver_get_waiting_for_idr(video_receiver))
++	{
++		if(!parsed || slice.slice_type != CHIAKI_BITSTREAM_SLICE_I)
++		{
++			video_receiver_retry_idr_request(video_receiver);
++			video_lost(video_receiver, video_receiver->frame_index_cur, video_receiver->frame_index_cur);
++			video_receiver->frame_index_prev = video_receiver->frame_index_cur;
++			return CHIAKI_ERR_SUCCESS;
++		}
++	}
++
++	// Never rewrite a P slice to refer to unrelated older pixels. Different
++	// motion residuals would then propagate until the next clean reference.
++	if(parsed && slice.slice_type == CHIAKI_BITSTREAM_SLICE_P && slice.reference_frame != 0xff)
++	{
++		ChiakiSeqNum16 ref = (ChiakiSeqNum16)(video_receiver->frame_index_cur - slice.reference_frame - 1);
++		if(!have_ref_frame(video_receiver, ref))
++		{
++			video_lost(video_receiver, video_receiver->frame_index_cur, video_receiver->frame_index_cur);
++			video_missing_reference(video_receiver);
++			video_receiver->frame_index_prev = video_receiver->frame_index_cur;
++			return CHIAKI_ERR_SUCCESS;
+ 		}
+ 	}
+ 
+ 	if(succ && video_receiver->session->video_sample_cb)
+ 	{
+ 		uint64_t arrival = chiaki_time_now_monotonic_us();
+-		bool cb_succ = video_receiver->session->video_sample_cb(frame, frame_size, video_receiver->frames_lost, recovered, video_receiver->session->video_sample_cb_user);
++		bool cb_succ = video_receiver->session->video_sample_cb(frame, frame_size, video_receiver->frames_lost, false, video_receiver->session->video_sample_cb_user);
+ 		chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
+ 		// Count reconstructed video samples only, excluding codec headers.
+ 		++video_receiver->frames_complete;
+@@ -351,10 +361,18 @@
+ 		if(!cb_succ)
+ 		{
+ 			succ = false;
++			video_lost(video_receiver, video_receiver->frame_index_cur, video_receiver->frame_index_cur);
++			video_missing_reference(video_receiver);
+ 			CHIAKI_LOGW(video_receiver->log, "Video callback did not process frame successfully.");
+ 		}
+ 		else
+ 		{
++			if(parsed && slice.slice_type == CHIAKI_BITSTREAM_SLICE_I)
++			{
++				chiaki_video_receiver_set_waiting_for_idr(video_receiver, false);
++				memset(video_receiver->reference_frames, -1, sizeof(video_receiver->reference_frames));
++			}
++			video_receiver->last_loss_report_ms = 0;
+ 			add_ref_frame(video_receiver, video_receiver->frame_index_cur);
+ 			CHIAKI_LOGV(video_receiver->log, "Added reference %c frame %d", slice.slice_type == CHIAKI_BITSTREAM_SLICE_I ? 'I' : 'P', (int)video_receiver->frame_index_cur);
+ 		}
+--- a/gui/src/main.cpp
++++ b/gui/src/main.cpp
+@@ -86,7 +86,7 @@
+ 	QGuiApplication::setOrganizationName("ChiakiUltra");
+ 	QGuiApplication::setApplicationName("ChiakiUltra");
+ 	QGuiApplication::setApplicationVersion(CHIAKI_VERSION);
+-	QGuiApplication::setApplicationDisplayName("Chiaki Ultra V0.3");
++	QGuiApplication::setApplicationDisplayName("Chiaki Ultra V0.3.1");
+ #if defined(Q_OS_MACOS)
+ 	// Use a plain CAMetalLayer for Vulkan windows. Qt's own layer presents in step with each
+ 	// live resize, but our swapchain presents from the render thread, so every resize step
+--- a/gui/src/qmlmainwindow.cpp
++++ b/gui/src/qmlmainwindow.cpp
+@@ -2937,9 +2937,9 @@
+     QString profile = settings->GetCurrentProfile();
+     qCCritical(chiakiGui) << "Current Profile: " << profile;
+     if(profile.isEmpty())
+-        QGuiApplication::setApplicationDisplayName("Chiaki Ultra V0.3");
++        QGuiApplication::setApplicationDisplayName("Chiaki Ultra V0.3.1");
+     else
+-        QGuiApplication::setApplicationDisplayName(QString("Chiaki Ultra V0.3 · %1").arg(profile));
++        QGuiApplication::setApplicationDisplayName(QString("Chiaki Ultra V0.3.1 · %1").arg(profile));
+     this->setTitle(QGuiApplication::applicationDisplayName());
+ }
+ 

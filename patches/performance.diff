@@ -1,0 +1,1748 @@
+--- a/gui/include/qmlmainwindow.h
++++ b/gui/include/qmlmainwindow.h
+@@ -10,6 +10,10 @@
+ #include <QLoggingCategory>
+ #include <deque>
+ #include <atomic>
++#include <memory>
++#include <QSet>
++#include <QVariantMap>
++namespace Ultra { struct Processor; }
+ 
+ extern "C" {
+ #include <libavcodec/avcodec.h>
+@@ -151,6 +155,16 @@
+     Q_INVOKABLE void requestOverlayUpdate();
+     Q_INVOKABLE void setOverlayInteractionActive(bool active);
+     Q_INVOKABLE void setStatsOverlayActive(bool active);
++    Q_PROPERTY(bool frameGeneration READ frameGeneration NOTIFY frameGenerationChanged)
++    bool frameGeneration() const;
++    Q_PROPERTY(bool predictiveFrames READ predictiveFrames NOTIFY frameGenerationChanged)
++    bool predictiveFrames() const;
++    Q_PROPERTY(int frameGenerationMode READ frameGenerationMode NOTIFY frameGenerationChanged)
++    int frameGenerationMode() const;
++    Q_INVOKABLE bool setFrameGenerationMode(int mode);
++    Q_INVOKABLE QVariantMap ultraOptions() const;
++    Q_INVOKABLE bool ultraSet(const QVariantMap &values);
++    Q_INVOKABLE QVariantMap ultraTelemetry() const;
+     Q_INVOKABLE void noteLoadingTransitionComplete();
+     Q_INVOKABLE void presentStartupWarmupFrame(unsigned width, unsigned height, bool hdr);
+     void armVerbosePlaceboQuietWindow();
+@@ -182,6 +196,8 @@
+     void pendingFrameAgeChanged();
+     void loadingTransitionCompleteChanged();
+     void statsOverlayActiveChanged();
++    void ultraToggle();
++    void frameGenerationChanged();
+ 
+ private:
+     friend class BufferedPlaybackPacerThread;
+@@ -214,7 +230,7 @@
+                              bool pending_frame_waiting,
+                              bool pending_overflow_waiting,
+                              qint64 present_interval_us,
+-                             qint64 present_submit_interval_us);
++                             qint64 present_submit_interval_us, qint64 pts);
+     void finalizeDeferredPresentIfIdle();
+     void processDeferredSwapTask(qint64 submit_begin_us,
+                                  int queue_depth_at_submit,
+@@ -222,7 +238,7 @@
+                                  bool pending_frame_waiting,
+                                  bool pending_overflow_waiting,
+                                  qint64 present_interval_us,
+-                                 qint64 present_submit_interval_us);
++                                 qint64 present_submit_interval_us, qint64 pts);
+     void drainDeferredSwaps();
+     void setStreamMaxFPS(unsigned int max_fps);
+     void createSwapchain();
+@@ -463,6 +479,8 @@
+     pl_options renderparams_opts = {};
+     bool renderparams_changed = false;
+     const struct pl_hook *fsr_hook = nullptr;
++    std::unique_ptr<Ultra::Processor> ultra_processor;
++    QSet<int> ultra_consumed;
+     const struct pl_hook *fsrcnnx_hook_8 = nullptr;
+     const struct pl_hook *fsrcnnx_hook_16 = nullptr;
+ 
+--- a/gui/src/controllermanager.cpp
++++ b/gui/src/controllermanager.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+ 
+ #include <controllermanager.h>
++#include "ultra.h"
+ 
+ #include <QCoreApplication>
+ #include <QByteArray>
+@@ -154,7 +155,13 @@
+ 		return;
+ 
+ 	auto timer = new QTimer(this);
+-	connect(timer, &QTimer::timeout, this, &ControllerManager::HandleEvents);
++	timer->setTimerType(Qt::PreciseTimer);
++	connect(timer, &QTimer::timeout, this, [this,timer] {
++		const int ms = Ultra::pollMs();
++		if (timer->interval()!=ms) timer->setInterval(ms);
++		if (Ultra::active) ++Ultra::polls;
++		HandleEvents();
++	});
+ 	timer->start(UPDATE_INTERVAL_MS);
+ 	auto move_timer = new QTimer(this);
+ 	connect(move_timer, &QTimer::timeout, this, &ControllerManager::CheckMoved);
+--- a/gui/src/main.cpp
++++ b/gui/src/main.cpp
+@@ -66,6 +66,16 @@
+ 
+ int real_main(int argc, char *argv[])
+ {
++	if (argc==3 && !strcmp(argv[1],"--ultra-fg-test")) {
++		QCoreApplication test(argc,argv);
++		extern int ultraFrameTest(const QString &dir);
++		return ultraFrameTest(test.arguments().at(2));
++	}
++	if (argc==3 && !strcmp(argv[1],"--ultra-bench")) {
++		QCoreApplication test(argc,argv);
++		extern int ultraBench(const QString &dir);
++		return ultraBench(test.arguments().at(2));
++	}
+ 	qRegisterMetaType<DiscoveryHost>();
+ 	qRegisterMetaType<RegisteredHost>();
+ 	qRegisterMetaType<HostMAC>();
+@@ -76,7 +86,7 @@
+ 	QGuiApplication::setOrganizationName("ChiakiUltra");
+ 	QGuiApplication::setApplicationName("ChiakiUltra");
+ 	QGuiApplication::setApplicationVersion(CHIAKI_VERSION);
+-	QGuiApplication::setApplicationDisplayName("Chiaki Ultra");
++	QGuiApplication::setApplicationDisplayName("Chiaki Ultra V0.2 — Performance Update");
+ #if defined(Q_OS_MACOS)
+ 	// Use a plain CAMetalLayer for Vulkan windows. Qt's own layer presents in step with each
+ 	// live resize, but our swapchain presents from the render thread, so every resize step
+@@ -142,6 +152,10 @@
+ 	QtWebEngineQuick::initialize();
+ #endif
+ 	QApplication app(argc, argv);
++	if (argc==3 && !strcmp(argv[1],"--ultra-check")) {
++		extern int ultraCheck(QApplication &,const QString &);
++		return ultraCheck(app,app.arguments().at(2));
++	}
+ 
+ #ifdef Q_OS_MACOS
+ 	QGuiApplication::setWindowIcon(QIcon(":/icons/chiaking_macos.svg"));
+--- a/gui/src/qml/Main.qml
++++ b/gui/src/qml/Main.qml
+@@ -358,7 +358,7 @@
+         onVisibleChanged: if (visible) requestActivate()
+ 
+         Shortcut {
+-            sequence: "Ctrl+O"
++            sequence: "Ctrl+I"
+             onActivated: root.closeDialog()
+         }
+ 
+@@ -388,7 +388,7 @@
+         onVisibleChanged: if (visible) requestActivate()
+ 
+         Shortcut {
+-            sequence: "Ctrl+O"
++            sequence: "Ctrl+I"
+             onActivated: root.closeDialog()
+         }
+ 
+@@ -418,7 +418,7 @@
+         onVisibleChanged: if (visible) requestActivate()
+ 
+         Shortcut {
+-            sequence: "Ctrl+O"
++            sequence: "Ctrl+I"
+             onActivated: root.closeDialog()
+         }
+ 
+--- a/gui/src/qml/StreamMenuWindow.qml
++++ b/gui/src/qml/StreamMenuWindow.qml
+@@ -11,6 +11,7 @@
+ 
+     property bool open: false
+     property bool closing: false
++    property Component performanceControls
+ 
+     signal closeRequested()
+     signal displaySettingsRequested()
+@@ -44,7 +45,7 @@
+     }
+ 
+     Shortcut {
+-        sequence: "Ctrl+O"
++        sequence: "Ctrl+I"
+         onActivated: {
+             if (streamMenuWindow.open)
+                 streamMenuWindow.closeRequested();
+@@ -81,6 +82,14 @@
+         Rectangle {
+             anchors.fill: parent
+             color: "#2b2b2b"
++        }
++
++        Loader {
++            anchors.left: parent.left
++            anchors.leftMargin: 30
++            anchors.top: parent.top
++            sourceComponent: streamMenuWindow.open || streamMenuWindow.closing
++                ? streamMenuWindow.performanceControls : null
+         }
+ 
+         RowLayout {
+--- a/gui/src/qml/StreamView.qml
++++ b/gui/src/qml/StreamView.qml
+@@ -7,6 +7,7 @@
+ import org.streetpea.chiaking
+ 
+ import "controls" as C
++import "UltraPerformance.js" as UltraPerformance
+ 
+ Item {
+     id: view
+@@ -42,7 +43,7 @@
+                 decoderRequested: settings.decoder, backend: Chiaki.window.runtimeRendererBackend,
+                 zeroCopyRequested: settings.useZeroCopy, directMappingRequested: settings.directFrameMapping,
+                 preset: settings.videoPreset, vsync: settings.vSyncEnabled,
+-                audioBufferMs: settings.audioBufferSize / 192, mixer: settings.placeboFrameMixer, deferredSwap: settings.vulkanDeferredSwap};
++                audioBufferMs: settings.audioBufferSize / 192, mixer: settings.placeboFrameMixer, deferredSwap: settings.vulkanDeferredSwap, ultra02:Chiaki.window.ultraOptions()};
+             // Avoid mixing settings when a change is made mid-stream.
+             const configKey = JSON.stringify(config);
+             if (configKey !== view.ultraRunConfig) {
+@@ -58,6 +59,11 @@
+                     return;
+                 }
+             }
++            const telemetry = Chiaki.window.ultraTelemetry()
++            for (const k of Object.keys(telemetry)) {
++                if (typeof telemetry[k] === "number" && telemetry[k] >= 0)
++                    sample[k] = telemetry[k]
++            }
+             view.ultraSamples.push(sample);
+             if (view.ultraSamples.length >= 60) {
+                 Chiaki.settings.ultraRecordBenchmark(view.ultraSamples, config);
+@@ -72,7 +78,106 @@
+     property list<Item> restoreFocusItems
+     readonly property bool useSeparateMenuWindow: Chiaki.window.runtimeRendererBackend === 1
+     readonly property int streamMenuHeight: 200
+-    readonly property bool streamStatsVisible: Chiaki.settings.showStreamStats && Chiaki.session && !(menuController.open || menuController.closing) && !sessionLoading && !sessionError && !(Chiaki.settings.audioVideoDisabled & 0x02)
++    property bool ultraVisible: Chiaki.settings.showStreamStats
++    Timer {
++        id: generationNoticeTimer
++        interval: 1900
++    }
++    Timer {
++        id: generationStatusTimer
++        interval: 400
++        onTriggered: {
++            if (Chiaki.session && Chiaki.window.frameGeneration)
++                generationNotice.message = qsTr("Génération GPU ×2  ·  ") + Chiaki.window.ultraTelemetry().generationStatus
++        }
++    }
++    Label {
++        id: generationNotice
++        property string message: ""
++        anchors.horizontalCenter: parent.horizontalCenter
++        anchors.top: parent.top
++        anchors.topMargin: 36
++        visible: generationNoticeTimer.running && !!Chiaki.session
++        z: 50
++        padding: 12
++        leftPadding: 20
++        rightPadding: 20
++        color: "#f3f8ff"
++        font.pixelSize: 16
++        text: message
++        Accessible.name: text
++        background: Rectangle { radius: 16; color: "#ed102442"; border.color: "#678acb" }
++    }
++    property int liveProfileIndex: -1
++    property var initialLiveSettings: null
++    property string liveProfileError: ""
++
++    function applyLiveProfile(index) {
++        if (!Chiaki.session)
++            return
++        if (!initialLiveSettings)
++            initialLiveSettings = UltraPerformance.snapshotLive(Chiaki.window.ultraOptions())
++        const values = index === 3 ? initialLiveSettings : UltraPerformance.liveSettings(index)
++        if (!Chiaki.window.ultraSet(values)) {
++            liveProfileError = qsTr("Impossible d’enregistrer le réglage")
++            return
++        }
++        liveProfileError = ""
++        liveProfileIndex = index
++    }
++
++    Component {
++        id: livePerformanceControls
++        RowLayout {
++            ToolButton {
++                text: "FPS"
++                checkable: true
++                checked: view.ultraVisible
++                Accessible.name: qsTr("Compteur FPS")
++                onClicked: {
++                    view.ultraVisible = !view.ultraVisible;
++                    menuController.close();
++                }
++            }
++
++            ComboBox {
++                id: frameMode
++                Layout.preferredWidth: 178
++                enabled: !!Chiaki.session
++                model: UltraPerformance.frameModeNames
++                currentIndex: Chiaki.window.frameGenerationMode
++                Accessible.name: qsTr("Mode vidéo")
++                Accessible.description: qsTr("Choisis Standard, Interpolation ×2 ou Réactif ×2")
++                onActivated: function(index) {
++                    const ok = Chiaki.window.setFrameGenerationMode(index)
++                    view.liveProfileError = ok ? "" : qsTr("Impossible d’enregistrer le mode vidéo")
++                    currentIndex = Qt.binding(() => Chiaki.window.frameGenerationMode)
++                }
++            }
++
++            ComboBox {
++                Layout.preferredWidth: 188
++                enabled: !!Chiaki.session
++                model: ["Competitive", "Balanced", "Cinematic", qsTr("Réglages de départ"), "RX 7900 XT"]
++                currentIndex: view.liveProfileIndex
++                displayText: view.liveProfileIndex < 0 ? qsTr("Profil en jeu") : currentText
++                Accessible.name: qsTr("Profil de performances en jeu")
++                Accessible.description: qsTr("Applique le filtre GPU, la réserve en mode file et la cadence SDL")
++                onActivated: function(index) {
++                    view.applyLiveProfile(index)
++                    currentIndex = Qt.binding(() => view.liveProfileIndex)
++                }
++            }
++
++            Label {
++                text: view.liveProfileError
++                visible: text.length > 0
++            }
++        }
++    }
++    readonly property bool streamStatsVisible: ultraVisible && !!Chiaki.session
++        && Chiaki.window.hasVideo && !menuController.open && !sessionError
++        && !(Chiaki.settings.audioVideoDisabled & 0x02)
+     property int separateMenuX: 0
+     property int separateMenuY: 0
+     property int separateMenuWidth: 0
+@@ -139,7 +244,11 @@
+         errorTextLabel.text = "";
+         sessionLoading = !(Chiaki.window.loadingTransitionComplete || (Chiaki.settings.audioVideoDisabled & 0x02));
+     }
+-    StackView.onDeactivated: Chiaki.window.keepVideo = false
++    StackView.onDeactivated: {
++        Chiaki.window.keepVideo = false;
++        Chiaki.window.setStatsOverlayActive(false);
++    }
++    StackView.onActivated: Chiaki.window.setStatsOverlayActive(streamStatsVisible)
+ 
+     Component.onCompleted: {
+         updateSeparateMenuGeometry();
+@@ -232,16 +341,16 @@
+                     if(Chiaki.settings.dpadTouchEnabled)
+                     {
+                         if(Chiaki.settings.audioVideoDisabled == 0x01)
+-                            qsTr("Audio Disabled in settings\n") + qsTr("Press %1 to open stream menu").arg(Chiaki.controllers.length ? Chiaki.settings.stringForStreamMenuShortcut() : "Ctrl+O") + "\n" + qsTr("Press %1 to toggle between regular dpad and dpad touch").arg(Chiaki.settings.stringForDpadShortcut())
++                            qsTr("Audio Disabled in settings\n") + qsTr("Press %1 to open stream menu").arg(Chiaki.controllers.length ? Chiaki.settings.stringForStreamMenuShortcut() : "Ctrl+I") + "\n" + qsTr("Press %1 to toggle between regular dpad and dpad touch").arg(Chiaki.settings.stringForDpadShortcut())
+                         else
+-                            qsTr("Press %1 to open stream menu").arg(Chiaki.controllers.length ? Chiaki.settings.stringForStreamMenuShortcut() : "Ctrl+O") + "\n" + qsTr("Press %1 to toggle between regular dpad and dpad touch").arg(Chiaki.settings.stringForDpadShortcut())
++                            qsTr("Press %1 to open stream menu").arg(Chiaki.controllers.length ? Chiaki.settings.stringForStreamMenuShortcut() : "Ctrl+I") + "\n" + qsTr("Press %1 to toggle between regular dpad and dpad touch").arg(Chiaki.settings.stringForDpadShortcut())
+                     }
+                     else
+                     {
+                         if(Chiaki.settings.audioVideoDisabled == 0x01)
+-                            qsTr("Audio Disabled in settings\n") + qsTr("Press %1 to open stream menu").arg(Chiaki.controllers.length ? Chiaki.settings.stringForStreamMenuShortcut() : "Ctrl+O")
++                            qsTr("Audio Disabled in settings\n") + qsTr("Press %1 to open stream menu").arg(Chiaki.controllers.length ? Chiaki.settings.stringForStreamMenuShortcut() : "Ctrl+I")
+                         else
+-                            qsTr("Press %1 to open stream menu").arg(Chiaki.controllers.length ? Chiaki.settings.stringForStreamMenuShortcut() : "Ctrl+O")
++                            qsTr("Press %1 to open stream menu").arg(Chiaki.controllers.length ? Chiaki.settings.stringForStreamMenuShortcut() : "Ctrl+I")
+                     }
+                 }
+                 visible: sessionLoading
+@@ -524,6 +633,13 @@
+                     ctx.fillStyle = gradient;
+                     ctx.fillRect(0, 0, width, height);
+                 }
++            }
++
++            Loader {
++                anchors.left: parent.left
++                anchors.leftMargin: 30
++                anchors.top: parent.top
++                sourceComponent: livePerformanceControls
+             }
+ 
+             RowLayout {
+@@ -946,6 +1062,7 @@
+         height: streamMenuHeight
+         open: useSeparateMenuWindow && menuController.open
+         closing: useSeparateMenuWindow && menuController.closing
++        performanceControls: view.useSeparateMenuWindow ? livePerformanceControls : null
+         onCloseRequested: menuController.close()
+         onDisplaySettingsRequested: {
+             menuController.close();
+@@ -1334,6 +1451,16 @@
+             }
+         }
+ 
++        function onUltraToggle() { view.ultraVisible = !view.ultraVisible }
++        function onFrameGenerationChanged() {
++            if (Chiaki.session) {
++                generationNotice.message = Chiaki.window.frameGeneration ? (Chiaki.window.predictiveFrames ?
++                                                  qsTr("×2 réactif  ·  priorité aux images réelles") : qsTr("×2  ·  interpolation"))
++                                                                         : qsTr("Génération GPU désactivée")
++                generationNoticeTimer.restart()
++                generationStatusTimer.restart()
++            }
++        }
+         function onMenuRequested() {
+             if (sessionPinDialog.opened || sessionStopDialog.opened || separateSessionPinWindow.visible || separateSessionStopWindow.visible)
+                 return;
+--- a/gui/src/qml/qml.qrc
++++ b/gui/src/qml/qml.qrc
+@@ -7,6 +7,7 @@
+     <file>Aurora.frag.qsb</file>
+     <file>shortcuts.png</file>
+     <file>StreamView.qml</file>
++    <file>UltraPerformance.js</file>
+     <file>StreamMenuWindow.qml</file>
+     <file>ConfirmDialog.qml</file>
+     <file>RemindDialog.qml</file>
+--- a/gui/src/qmlbackend.cpp
++++ b/gui/src/qmlbackend.cpp
+@@ -1,4 +1,5 @@
+ #include "qmlbackend.h"
++#include "ultra.h"
+ #include "qmlsettings.h"
+ #include "qmlmainwindow.h"
+ #include "streamsession.h"
+@@ -737,6 +738,7 @@
+ 
+ void QmlBackend::setDiscoveryEnabled(bool enabled)
+ {
++    if (!Ultra::testRoot.isEmpty()) return;
+     discovery_manager.SetActive(enabled);
+     emit discoveryEnabledChanged();
+ }
+@@ -1130,6 +1132,15 @@
+         ChiakiFfmpegFrame frame = chiaki_ffmpeg_decoder_pull_frame(decoder, &frames_lost);
+         if (!frame.frame)
+             return;
++        const int hw = frame.frame->hw_frames_ctx != nullptr;
++        if (Ultra::hardware.exchange(hw) != hw) {
++            const char *pix = av_get_pix_fmt_name(static_cast<AVPixelFormat>(frame.frame->format));
++            QMutexLocker lock(&Ultra::metadata);
++            Ultra::decoder = QString::fromLatin1(decoder->av_codec->name) + " / " +
++                (hw ? QStringLiteral("GPU ") : QStringLiteral("CPU ")) + (pix ? pix : "?");
++            if (hw) qInfo() << "Ultra: decoded frame" << Ultra::decoder;
++            else qWarning() << "Ultra: software decoding active" << Ultra::decoder;
++        }
+         logDecoderDeliveryStats(static_cast<qint64>(chiaki_time_now_monotonic_us()), frames_lost, frame.recovered);
+         logDecoderFramePtsStats(static_cast<qint64>(chiaki_time_now_monotonic_us()), frame.pts, frame.duration);
+         if (frame.recovered)
+--- a/gui/src/qmlmainwindow.cpp
++++ b/gui/src/qmlmainwindow.cpp
+@@ -1,4 +1,5 @@
+ #include "qmlmainwindow.h"
++#include "ultragpu.h"
+ #include "qmlbackend.h"
+ #include "qmlsvgprovider.h"
+ #include "chiaki/log.h"
+@@ -49,6 +50,8 @@
+ #include <QQuickRenderControl>
+ #include <QQuickGraphicsDevice>
+ #include <QTimer>
++#include <QPainter>
++#include <QScreen>
+ #include <QWaitCondition>
+ #include <QProcess>
+ #include <QProcessEnvironment>
+@@ -105,6 +108,10 @@
+     qint64 locked_us = 0;
+ };
+ 
++#include "ultrabench.h"
++#include "ultraframetest.h"
++int ultraBench(const QString &dir) { return Ultra::bench(dir); }
++
+ class StatsOverlayWidget : public QWidget
+ {
+ public:
+@@ -120,176 +127,91 @@
+         setAttribute(Qt::WA_TransparentForMouseEvents);
+         setFocusPolicy(Qt::NoFocus);
+         setAutoFillBackground(false);
+-
+-        auto *outer = new QHBoxLayout(this);
+-        outer->setContentsMargins(0, 0, 6, 0);
+-        outer->setSpacing(0);
+-        outer->addStretch(1);
+-
+-        auto *panel = new QFrame(this);
+-        panel->setObjectName(QStringLiteral("statsPanel"));
+-        panel->setStyleSheet(QStringLiteral(
+-            "#statsPanel {"
+-            "  background: rgba(0, 0, 0, 140);"
+-            "  border-radius: 10px;"
+-            "}"
+-            "QLabel { color: white; }"));
+-        panel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Minimum);
+-
+-        auto *panelLayout = new QVBoxLayout(panel);
+-        panelLayout->setContentsMargins(14, 12, 14, 12);
+-        panelLayout->setSpacing(8);
+-
+-        auto makeRow = [panelLayout](const QString &title, const QColor &valueColor, QFont titleFont, QFont valueFont, QLabel *&valueLabel) {
+-            auto *row = new QWidget(panelLayout->parentWidget());
+-            auto *rowLayout = new QHBoxLayout(row);
+-            rowLayout->setContentsMargins(0, 0, 0, 0);
+-            rowLayout->setSpacing(8);
+-            auto *titleLabel = new QLabel(title, row);
+-            titleLabel->setFont(titleFont);
+-            titleLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+-            titleLabel->setMinimumWidth(110);
+-            auto *value = new QLabel(row);
+-            value->setFont(valueFont);
+-            value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+-            value->setStyleSheet(QStringLiteral("color: %1;").arg(valueColor.name()));
+-            value->setTextInteractionFlags(Qt::NoTextInteraction);
+-            valueLabel = value;
+-            rowLayout->addWidget(titleLabel);
+-            rowLayout->addWidget(value, 1);
+-            panelLayout->addWidget(row);
+-            return row;
+-        };
+-
+-        QFont titleFont;
+-        titleFont.setPixelSize(15);
+-        QFont valueFont;
+-        valueFont.setPixelSize(18);
+-        valueFont.setBold(true);
+-
+-        bitrateRow = makeRow(tr("Mbps"), QColor(QStringLiteral("#00a7ff")), titleFont, valueFont, bitrateValue);
+-        queueRow = makeRow(tr("queue depth avg"), QColor(QStringLiteral("#90caf9")), titleFont, valueFont, queueDepthValue);
+-        pendingRow = makeRow(tr("pending frame age"), QColor(QStringLiteral("#90caf9")), titleFont, valueFont, pendingAgeValue);
+-        packetLossRow = makeRow(tr("packet loss"), QColor(QStringLiteral("#ef9a9a")), titleFont, valueFont, packetLossValue);
+-        droppedFramesRow = makeRow(tr("dropped frames"), QColor(QStringLiteral("#ef9a9a")), titleFont, valueFont, droppedFramesValue);
+-        lostFramesRow = makeRow(tr("lost frames"), QColor(QStringLiteral("#ef9a9a")), titleFont, valueFont, lostFramesValue);
+-
+-        outer->addWidget(panel, 0, Qt::AlignRight | Qt::AlignVCenter);
+-
+-        connect(owner, &QmlMainWindow::queueDepthAverageChanged, this, &StatsOverlayWidget::refresh);
+-        connect(owner, &QmlMainWindow::pendingFrameAgeChanged, this, &StatsOverlayWidget::refresh);
+-        connect(owner, &QmlMainWindow::droppedFramesChanged, this, &StatsOverlayWidget::refresh);
+-        if (backend) {
+-            connect(backend, &QmlBackend::sessionChanged, this, [this](StreamSession *s) {
+-                setSession(s);
+-                refresh();
+-            });
+-            setSession(backend->qmlSession());
+-        }
++        connect(&timer,&QTimer::timeout,this,[this]{refresh();});
++    }
++    void setOverlayVisible(bool visible) {
++        if (!visible) { timer.stop(); hide(); return; }
+         refresh();
+-    }
+-
+-    void setOverlayVisible(bool visible)
+-    {
+-        if (visible) {
+-            updateTransientParent();
+-            syncGeometry();
+-            refresh();
+-            if (!isVisible())
+-                show();
+-            updateTransientParent();
+-            if (owner)
+-                owner->requestActivate();
+-        } else {
+-            if (QWindow *overlay_window = windowHandle())
+-                overlay_window->setTransientParent(nullptr);
+-            hide();
+-        }
+-    }
+-
+-    void syncGeometry()
+-    {
+-        if (!owner)
+-            return;
+-        const QRect g = owner->geometry();
+-        if (geometry() != g)
+-            setGeometry(g);
+-    }
+-
+-    void updateTransientParent()
+-    {
+-        if (!owner)
+-            return;
+-        if (QWindow *overlay_window = windowHandle())
+-            overlay_window->setTransientParent(owner);
+-    }
+-
+-    void setSession(StreamSession *session)
+-    {
+-        if (session == current_session)
+-            return;
+-        if (current_session)
+-            QObject::disconnect(current_session, nullptr, this, nullptr);
+-        current_session = session;
+-        if (current_session) {
+-            connect(current_session, &StreamSession::MeasuredBitrateChanged, this, &StatsOverlayWidget::refresh);
+-            connect(current_session, &StreamSession::AveragePacketLossChanged, this, &StatsOverlayWidget::refresh);
+-            connect(current_session, &StreamSession::FramesLostChanged, this, &StatsOverlayWidget::refresh);
+-            connect(current_session, &StreamSession::ConnectedChanged, this, &StatsOverlayWidget::refresh);
+-        }
+-    }
+-
+-    void refresh()
+-    {
+-        StreamSession *session = current_session;
+-        const bool hasSession = session != nullptr;
+-
+-        bitrateRow->setVisible(hasSession);
+-        if (hasSession)
+-            bitrateValue->setText(QString::number(session->GetMeasuredBitrate(), 'f', 1));
+-        else
+-            bitrateValue->clear();
+-
+-        queueRow->setVisible(true);
+-        queueDepthValue->setText(QString::number(owner ? owner->queueDepthAverage() : 0.0, 'f', 1));
+-        pendingRow->setVisible(true);
+-        pendingAgeValue->setText(tr("%1 ms").arg((owner ? owner->pendingFrameAge() : 0.0) * 1000.0, 0, 'f', 0));
+-
+-        packetLossRow->setVisible(hasSession);
+-        if (hasSession) {
+-            const double packetLoss = session->GetAveragePacketLoss();
+-            packetLossValue->setText(QStringLiteral("%1%").arg((packetLoss * 100.0), 0, 'f', 1));
+-        } else {
+-            packetLossValue->clear();
+-        }
+-
+-        const int droppedFrames = owner ? owner->droppedFrames() : 0;
+-        droppedFramesValue->setText(QString::number(droppedFrames));
+-        droppedFramesRow->setVisible(droppedFrames > 0);
+-
+-        lostFramesRow->setVisible(hasSession);
+-        if (hasSession)
+-            lostFramesValue->setText(QString::number(session->GetFramesLost()));
+-        else
+-            lostFramesValue->clear();
+-    }
+-
++        if (!windowHandle()) winId();
++        if (windowHandle()) windowHandle()->setTransientParent(owner);
++        if (!isVisible()) show();
++        timer.start(1000/Ultra::cfg.hz);
++    }
++    void syncGeometry() {
++        if (!owner) return;
++        const int corner=Ultra::cfg.corner;
++        const auto g=owner->geometry();
++        const int inset=14;
++        move(g.x()+((corner&1) ? g.width()-width()-inset : inset),
++             g.y()+((corner&2) ? g.height()-height()-inset : inset));
++    }
+ private:
+-    QPointer<QmlMainWindow> owner;
+-    QPointer<QmlBackend> backend;
+-    QPointer<StreamSession> current_session;
+-    QWidget *bitrateRow = nullptr;
+-    QWidget *queueRow = nullptr;
+-    QWidget *pendingRow = nullptr;
+-    QWidget *packetLossRow = nullptr;
+-    QWidget *droppedFramesRow = nullptr;
+-    QWidget *lostFramesRow = nullptr;
+-    QLabel *bitrateValue = nullptr;
+-    QLabel *queueDepthValue = nullptr;
+-    QLabel *pendingAgeValue = nullptr;
+-    QLabel *packetLossValue = nullptr;
+-    QLabel *droppedFramesValue = nullptr;
+-    QLabel *lostFramesValue = nullptr;
++    QmlMainWindow *owner;
++    QmlBackend *backend;
++    QTimer timer;
++    QStringList rows;
++    QFont face;
++    QColor accent;
++    void refresh() {
++        if (timer.isActive() && timer.interval()!=1000/Ultra::cfg.hz) timer.setInterval(1000/Ultra::cfg.hz);
++        const auto data=owner->ultraTelemetry();
++        const bool detail=Ultra::cfg.detail;
++        const int fps=Ultra::fpsOut;
++        rows.clear();
++        if (detail) rows << "CHIAKI ULTRA    /    PERFORMANCE";
++        rows << (fps<0 ? QStringLiteral("N/A FPS") : QString::number(fps)+" FPS");
++        if (!detail && Ultra::cfg.framegen)
++            rows.last() += Ultra::fpsGenerated>0 ? QStringLiteral("  ×2") : QStringLiteral("  ×2 …");
++        if (detail) {
++            rows << data.value("lines").toStringList();
++            if (auto *s=backend->qmlSession()) {
++                rows << QString("Débit  %1 Mb/s    Pertes  %2 %").arg(s->GetMeasuredBitrate(),0,'f',1)
++                         .arg(s->GetAveragePacketLoss()*100.,0,'f',2)
++                     << QString("Perdues  %1    Écartées  %2").arg(s->GetFramesLost()).arg(owner->droppedFrames())
++                     << QString("Attente  %1 ms    File moy.  %2").arg(owner->pendingFrameAge()*1000.,0,'f',1)
++                         .arg(owner->queueDepthAverage(),0,'f',1);
++            }
++        }
++        accent=Qt::white;
++        if (Ultra::cfg.color && fps>=0) {
++            int target=qMax(1,Ultra::maxFps.load()) * (Ultra::fpsGenerated>0 ? 2 : 1);
++            accent=QColor(fps>=target*.95 ? "#9DF8DD" : fps>=target*.8 ? "#FFDE83" : "#FF9FA4");
++        }
++        face=QFont("Segoe UI"); face.setWeight(QFont::DemiBold);
++        int px=Ultra::cfg.size;
++        for (;;) {
++            face.setPixelSize(px);
++            const QFontMetrics fm(face);
++            int w=0;
++            for (const auto &row:rows) w=qMax(w,fm.horizontalAdvance(row));
++            const int h=(fm.height()+2)*int(rows.size())+16;
++            if (px<=10 || (w+54<owner->width() && h+32<owner->height())) {
++                resize(qMin(w+26,qMax(1,owner->width()-28)),h);
++                break;
++            }
++            --px;
++        }
++        syncGeometry(); update();
++    }
++    void paintEvent(QPaintEvent *) override {
++        QPainter p(this);
++        p.setRenderHint(QPainter::Antialiasing);
++        p.setOpacity(Ultra::cfg.opacity/100.);
++        if (!Ultra::cfg.clear) {
++            p.setPen(Qt::NoPen); p.setBrush(QColor(7,15,32,220));
++            p.drawRoundedRect(rect(),12,12);
++        }
++        p.setFont(face);
++        const QFontMetrics fm(face);
++        int y=8+fm.ascent();
++        for (const auto &row:rows) {
++            const QString line=fm.elidedText(row,Qt::ElideRight,width()-22);
++            p.setPen(Qt::black); p.drawText(13,y+1,line);
++            p.setPen(row.endsWith(" FPS") ? accent : QColor("#F2F6FF"));
++            p.drawText(12,y,line);
++            y+=fm.height()+2;
++        }
++    }
+ };
+ 
+ class DeferredPresentPacerThread final : public QThread
+@@ -486,6 +408,7 @@
+ struct DeferredSwapTask
+ {
+     qint64 submit_request_us = 0;
++    qint64 video_pts = -1;
+     int queue_depth_at_submit = 0;
+     int depth_limit = 0;
+     bool pending_frame_waiting = false;
+@@ -563,7 +486,7 @@
+                                                task.pending_frame_waiting,
+                                                task.pending_overflow_waiting,
+                                                task.present_interval_us,
+-                                               task.present_submit_interval_us);
++                                               task.present_submit_interval_us, task.video_pts);
+             }
+ 
+             {
+@@ -2682,6 +2605,8 @@
+     // User shader hooks hold a reference to the GPU (their descriptors destroy
+     // buffers/textures via p->gpu), so they must be released before the GPU is.
+     pl_mpv_user_shader_destroy(&fsr_hook);
++    ultra_processor->framegen.destroy();
++    ultra_processor->destroy();
+     pl_mpv_user_shader_destroy(&fsrcnnx_hook_8);
+     pl_mpv_user_shader_destroy(&fsrcnnx_hook_16);
+     if (render_backend == RenderBackend::Vulkan) {
+@@ -2813,6 +2738,69 @@
+         scheduleUpdate(true, UpdateRequestReason::Unknown);
+ }
+ 
++#include "ultracheck.h"
++
++QVariantMap QmlMainWindow::ultraOptions() const { return Ultra::options(); }
++bool QmlMainWindow::predictiveFrames() const { return Ultra::cfg.predict!=0; }
++bool QmlMainWindow::frameGeneration() const { return Ultra::cfg.framegen!=0; }
++int QmlMainWindow::frameGenerationMode() const
++{
++    if (!frameGeneration())
++        return 0;
++    return predictiveFrames() ? 2 : 1;
++}
++
++bool QmlMainWindow::setFrameGenerationMode(int mode)
++{
++    switch (mode) {
++    case 0:
++        return ultraSet({{"framegen", 0}});
++    case 1:
++        return ultraSet({{"framegen", 1}, {"predict", 0}});
++    case 2:
++        return ultraSet({{"framegen", 1}, {"predict", 1}});
++    default:
++        return false;
++    }
++}
++
++bool QmlMainWindow::ultraSet(const QVariantMap &values) {
++    const bool old=frameGeneration(), wasPredictive=predictiveFrames();
++    if (!Ultra::configure(values)) return false;
++    if (old!=frameGeneration() || wasPredictive!=predictiveFrames()) emit frameGenerationChanged();
++    return true;
++}
++QVariantMap QmlMainWindow::ultraTelemetry() const {
++    using namespace Ultra;
++    auto val=[](int x){return x<0 ? QStringLiteral("N/A") : QString::number(x);};
++    auto ms=[](int x){return x<0 ? QStringLiteral("N/A") : QString::number(x/1000.,'f',2)+" ms";};
++    auto state=[](int x){return x<0 ? QStringLiteral("N/A") : x ? QStringLiteral("oui") : QStringLiteral("non");};
++    QMutexLocker lock(&metadata);
++    const int filter = scaler.load();
++    QStringList rows;
++    rows << QString("Flux  %1    Décodé  %2    Écran  %3 Hz").arg(val(fpsIn),val(fpsDec),
++                   screen()?QString::number(screen()->refreshRate(),'f',1):QStringLiteral("N/A"))
++         << QString("Sortie  %1 réelles + %2 générées/s").arg(val(fpsReal),val(fpsGenerated))
++         << QString("Génération ×2  %1    %2").arg(generationStatus(),ms(genUs))
++         << QString("Vidéo locale  ·  arrivée → soumission  %1").arg(ms(realPathUs))
++         << QString("RTT  N/A    Gigue vidéo  %1").arg(ms(jitter))
++         << QString("FFmpeg  %1    Rendu CPU  %2").arg(ms(decodeUs),ms(renderUs))
++         << QString("GPU  %1    Passes FSR  %2").arg(ms(gpuUs),ms(upscaleUs))
++         << QString("File  %1    Réserve  %2").arg(direct ? "direct" : val(queue),direct ? "—" : val(pendingFrameOverflowEnabled() ? limit() : 0))
++         << QString("Entrée locale  %1    SDL  %2/s").arg(ms(now()-lastInput>2000000 ? -1 : inputUs.load()),val(pollRate))
++         << (sw ? QString("%1 × %2   →   %3 × %4").arg(sw.load()).arg(sh.load()).arg(dw.load()).arg(dh.load()) : QStringLiteral("Image  N/A"))
++         << QString("%1    %2").arg(Ultra::renderer,decoder)
++         << QString("GPU  %1    Zero-copy  %2").arg(state(hardware),state(zeroCopy))
++         << QString("Filtre  %1%2").arg(filter<0 ? "N/A" : names[filter],reduced ? " (repli)" : "")
++         << QString("Réseau stable  %1    File minimale  %2").arg(state(stable),state(direct || !limit() || !pendingFrameOverflowEnabled()))
++         << QString("%1   ·   dédiée  %2").arg(gpu,state(dedicated));
++    return {{"lines",rows},{"fps",fpsOut.load()},{"fpsReal",fpsReal.load()},
++        {"fpsGenerated",fpsGenerated.load()},{"generationUs",genUs.load()},{"realSubmitUs",realPathUs.load()},{"generationStatus",generationStatus()},{"in",fpsIn.load()},{"decoded",fpsDec.load()},
++        {"jitterUs",jitter.load()},{"gpuUs",gpuUs.load()},{"fsrUs",upscaleUs.load()},
++        {"decodeUs",decodeUs.load()},{"renderUs",renderUs.load()},{"pollRate",pollRate.load()},
++        {"zeroCopy",zeroCopy.load()},{"algorithm",scaler.load()},{"inputUs",now()-lastInput>2000000?-1:inputUs.load()}};
++}
++
+ void QmlMainWindow::setStatsOverlayActive(bool active)
+ {
+     const bool previous = stats_overlay_visible;
+@@ -2881,9 +2869,9 @@
+     QString profile = settings->GetCurrentProfile();
+     qCCritical(chiakiGui) << "Current Profile: " << profile;
+     if(profile.isEmpty())
+-        QGuiApplication::setApplicationDisplayName("chiaki-ng");
++        QGuiApplication::setApplicationDisplayName("Chiaki Ultra V0.2");
+     else
+-        QGuiApplication::setApplicationDisplayName(QString("chiaki-ng:%1").arg(profile));
++        QGuiApplication::setApplicationDisplayName(QString("Chiaki Ultra V0.2 · %1").arg(profile));
+     this->setTitle(QGuiApplication::applicationDisplayName());
+ }
+ 
+@@ -2909,6 +2897,14 @@
+         pending_renderer_fallback_reason.clear();
+         QMetaObject::invokeMethod(quick_item, "showRendererFallbackDialog",
+                                   Q_ARG(QVariant, QVariant::fromValue(reason)));
++    }
++    if (!Ultra::testRoot.isEmpty() && qEnvironmentVariableIntValue("CHIAKI_TEST_FG")) {
++        setFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus |
++                 Qt::WindowTransparentForInput | Qt::WindowStaysOnBottomHint);
++        setOpacity(0);
++        setGeometry(-10000,-10000,2560,1440);
++        showNormal();
++        return;
+     }
+     auto screen_size = QGuiApplication::primaryScreen()->availableSize();
+     resize(screen_size);
+@@ -3020,6 +3016,7 @@
+     if (!frame.frame)
+         return;
+ 
++    Ultra::arrive(frame.frame->pts,present_entry_us);
+     if (bypass_frame_queue) {
+         {
+             QMutexLocker locker(&direct_frame_mutex);
+@@ -3169,6 +3166,10 @@
+     bool render_pending_now = false;
+     const bool pending_submission_active = pending_frame_submission_active.loadAcquire() != 0;
+     const bool should_rearm_stored_frame = [&]() {
++        // A frame can arrive while a cached endpoint is being presented.
++        // Coalesce a new update even if a pending slot is already occupied.
++        if (Ultra::active && Ultra::cfg.framegen && !schedule_frame_mixer_active.loadAcquire())
++            return true;
+         QMutexLocker locker(&render_schedule_mutex);
+         render_scheduled_now = render_scheduled;
+         render_pending_now = render_pending;
+@@ -3711,6 +3712,15 @@
+                         frame.frame = nullptr;
+                     return false;
+                 }
++                // A shrinking reserve must never replay older frames after a newer slot.
++                if (!overflow_limit) {
++                    while (!pending_frame_overflow.empty()) {
++                        auto &old = pending_frame_overflow.front();
++                        av_frame_free(&old.frame);
++                        pending_frame_overflow.pop_front();
++                        increaseDroppedFrames();
++                    }
++                }
+                 if (overflow_limit == 0) {
+                     logDroppedFrameReason("pending_overflow_disabled_replace", static_cast<qint64>(chiaki_time_now_monotonic_us()), pending_pts,
+                                           "overflow disabled");
+@@ -3724,7 +3734,7 @@
+                     pending_frame_stored_us = now_us;
+                     replaced_existing = true;
+                 } else {
+-                    if (pending_frame_overflow.size() >= overflow_limit) {
++                    while (pending_frame_overflow.size() >= overflow_limit) {
+                         PendingFrameEntry dropped = std::move(pending_frame_overflow.front());
+                         pending_frame_overflow.pop_front();
+                         if (dropped.frame) {
+@@ -4671,7 +4681,7 @@
+     int depth_limit = kDefaultQueueDepthLimit;
+ 
+     // Test hook: allow forcing queue depth via env var for quick A/B experiments.
+-    const QByteArray force_depth = qgetenv("CHIAKI_TEST_QUEUE_DEPTH");
++    static const QByteArray force_depth = qgetenv("CHIAKI_TEST_QUEUE_DEPTH");
+     if (!force_depth.isEmpty()) {
+         bool ok = false;
+         const int v = force_depth.toInt(&ok);
+@@ -4693,7 +4703,7 @@
+     // intentionally tight so it absorbs short bursts without building a long
+     // presentation backlog.
+     Q_UNUSED(submission_depth_limit);
+-    return 2;
++    return Ultra::limit();
+ }
+ 
+ AVBufferRef *QmlMainWindow::vulkanHwDeviceCtx()
+@@ -4716,75 +4726,7 @@
+         return nullptr;
+     }
+ 
+-    vulkan_hw_dev_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VULKAN);
+-    AVHWDeviceContext *hwctx = reinterpret_cast<AVHWDeviceContext*>(vulkan_hw_dev_ctx->data);
+-    hwctx->user_opaque = const_cast<void*>(reinterpret_cast<const void*>(placebo_vulkan));
+-    AVVulkanDeviceContext *vkctx = reinterpret_cast<AVVulkanDeviceContext*>(hwctx->hwctx);
+-    vkctx->get_proc_addr = placebo_vulkan->get_proc_addr;
+-    vkctx->inst = placebo_vulkan->instance;
+-    vkctx->phys_dev = placebo_vulkan->phys_device;
+-    vkctx->act_dev = placebo_vulkan->device;
+-    vkctx->device_features = *placebo_vulkan->features;
+-    vkctx->enabled_inst_extensions = placebo_vk_inst->extensions;
+-    vkctx->nb_enabled_inst_extensions = placebo_vk_inst->num_extensions;
+-    vkctx->enabled_dev_extensions = placebo_vulkan->extensions;
+-    vkctx->nb_enabled_dev_extensions = placebo_vulkan->num_extensions;
+-
+-#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 34, 100)
+-    vkctx->nb_qf = 0;
+-    if (placebo_vulkan->queue_graphics.index >= 0 && placebo_vulkan->queue_graphics.count > 0) {
+-        AVVulkanDeviceQueueFamily &qf = vkctx->qf[vkctx->nb_qf++];
+-        qf.idx = placebo_vulkan->queue_graphics.index;
+-        qf.num = placebo_vulkan->queue_graphics.count;
+-        qf.flags = VK_QUEUE_GRAPHICS_BIT;
+-        qf.video_caps = static_cast<VkVideoCodecOperationFlagBitsKHR>(0);
+-    }
+-    if (placebo_vulkan->queue_transfer.index >= 0 && placebo_vulkan->queue_transfer.count > 0) {
+-        AVVulkanDeviceQueueFamily &qf = vkctx->qf[vkctx->nb_qf++];
+-        qf.idx = placebo_vulkan->queue_transfer.index;
+-        qf.num = placebo_vulkan->queue_transfer.count;
+-        qf.flags = VK_QUEUE_TRANSFER_BIT;
+-        qf.video_caps = static_cast<VkVideoCodecOperationFlagBitsKHR>(0);
+-    }
+-    if (placebo_vulkan->queue_compute.index >= 0 && placebo_vulkan->queue_compute.count > 0) {
+-        AVVulkanDeviceQueueFamily &qf = vkctx->qf[vkctx->nb_qf++];
+-        qf.idx = placebo_vulkan->queue_compute.index;
+-        qf.num = placebo_vulkan->queue_compute.count;
+-        qf.flags = VK_QUEUE_COMPUTE_BIT;
+-        qf.video_caps = static_cast<VkVideoCodecOperationFlagBitsKHR>(0);
+-    }
+-    if (vk_decode_queue_index >= 0) {
+-        AVVulkanDeviceQueueFamily &qf = vkctx->qf[vkctx->nb_qf++];
+-        qf.idx = vk_decode_queue_index;
+-        qf.num = 1;
+-        qf.flags = VK_QUEUE_VIDEO_DECODE_BIT_KHR;
+-        qf.video_caps = static_cast<VkVideoCodecOperationFlagBitsKHR>(
+-            VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR | VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR);
+-    }
+-#else
+-    vkctx->queue_family_index = placebo_vulkan->queue_graphics.index;
+-    vkctx->nb_graphics_queues = placebo_vulkan->queue_graphics.count;
+-    vkctx->queue_family_tx_index = placebo_vulkan->queue_transfer.index;
+-    vkctx->nb_tx_queues = placebo_vulkan->queue_transfer.count;
+-    vkctx->queue_family_comp_index = placebo_vulkan->queue_compute.index;
+-    vkctx->nb_comp_queues = placebo_vulkan->queue_compute.count;
+-    vkctx->queue_family_decode_index = vk_decode_queue_index;
+-    vkctx->nb_decode_queues = 1;
+-#endif
+-
+-    vkctx->lock_queue = [](struct AVHWDeviceContext *dev_ctx, uint32_t queue_family, uint32_t index) {
+-        auto vk = reinterpret_cast<pl_vulkan>(dev_ctx->user_opaque);
+-        vk->lock_queue(vk, queue_family, index);
+-    };
+-    vkctx->unlock_queue = [](struct AVHWDeviceContext *dev_ctx, uint32_t queue_family, uint32_t index) {
+-        auto vk = reinterpret_cast<pl_vulkan>(dev_ctx->user_opaque);
+-        vk->unlock_queue(vk, queue_family, index);
+-    };
+-    if (av_hwdevice_ctx_init(vulkan_hw_dev_ctx) < 0) {
+-        qCWarning(chiakiGui) << "Failed to create Vulkan decode context";
+-        av_buffer_unref(&vulkan_hw_dev_ctx);
+-    }
+-
++    vulkan_hw_dev_ctx = Ultra::sharedContext(placebo_vulkan,placebo_vk_inst,vk_decode_queue_index);
+     return vulkan_hw_dev_ctx;
+ }
+ 
+@@ -4834,7 +4776,10 @@
+ 
+ void QmlMainWindow::init(Settings *settings, bool exit_app_on_stream_exit)
+ {
++    ultra_processor = std::make_unique<Ultra::Processor>();
+     bypass_frame_queue = settings->GetDirectFrameMapping();
++    Ultra::configure({}, true);
++    Ultra::direct = bypass_frame_queue;
+     render_backend = settings->GetRenderBackend();
+     setSurfaceType(render_backend == RenderBackend::Vulkan ? QWindow::VulkanSurface : QWindow::OpenGLSurface);
+     qparams = {};
+@@ -4918,6 +4863,7 @@
+     };
+ 
+     auto fallbackToOpenGL = [&](const QString &reason) {
++        Ultra::renderer = "OpenGL"; Ultra::gpu = "N/A"; Ultra::dedicated = -1;
+         qCWarning(chiakiGui) << "Vulkan renderer initialization failed, falling back to OpenGL:" << reason;
+         pending_renderer_fallback_reason = reason;
+         // Vulkan was given up on without a crash, so the next launch shouldn't count this one
+@@ -5033,7 +4979,14 @@
+             .opt_extensions = opt_dev_extensions,
+             .num_opt_extensions = 4,
+         };
++        if (Ultra::cfg.dedicated)
++            vulkan_params.device = Ultra::chooseDevice(vulkan_params);
+         placebo_vulkan = pl_vulkan_create(placebo_log, &vulkan_params);
++        if (!placebo_vulkan && vulkan_params.device) {
++            qWarning("Ultra: dedicated GPU unavailable, retrying automatic selection");
++            vulkan_params.device = VK_NULL_HANDLE;
++            placebo_vulkan = pl_vulkan_create(placebo_log, &vulkan_params);
++        }
+         if (!placebo_vulkan) {
+             fallbackToOpenGL(QStringLiteral("Failed to create Vulkan device"));
+         } else {
+@@ -5067,6 +5020,9 @@
+         };
+         vk_funcs.vkGetPhysicalDeviceProperties2(placebo_vulkan->phys_device, &device_props);
+         vk_device_props = device_props.properties;
++        Ultra::gpu = QString::fromUtf8(vk_device_props.deviceName);
++        Ultra::renderer = "Vulkan";
++        Ultra::dedicated = vk_device_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+         vk_device_driver_props = driver_props;
+         if(vk_device_props.vendorID == 0x1002)
+         {
+@@ -5162,6 +5118,7 @@
+         const bool preserve_startup_warmup = s && startup_warmup_preserve_next_session_change;
+         startup_warmup_preserve_next_session_change = false;
+         session = s;
++        Ultra::reset(s != nullptr);
+         stream_session_active.storeRelease(s ? 1 : 0);
+         startup_video_visible_generation.fetchAndAddRelaxed(1);
+         grab_input = 0;
+@@ -5568,6 +5525,13 @@
+ 
+ void QmlMainWindow::scheduleRenderIfBacklog(UpdateRequestReason reason)
+ {
++    // libplacebo retains the current frame at depth one. Repeatedly rendering
++    // that same image would spin without the source-rate throttle. New input
++    // and the endpoint timer both explicitly request the next presentation.
++    if (!bypass_frame_queue && Ultra::cfg.framegen && Ultra::active &&
++        !schedule_frame_mixer_active.loadAcquire() && queue_depth_cached.loadAcquire()==1 &&
++        !hasPendingFrame() && !placebo_reset_pending.loadAcquire())
++        return;
+     if (render_backend == RenderBackend::Vulkan && vulkan_deferred_swap_enabled && deferred_present_in_flight.loadAcquire() != 0)
+         return;
+ 
+@@ -5697,12 +5661,13 @@
+                                         bool pending_frame_waiting,
+                                         bool pending_overflow_waiting,
+                                         qint64 present_interval_us,
+-                                        qint64 present_submit_interval_us)
++                                        qint64 present_submit_interval_us, qint64 pts)
+ {
+     if (!vulkan_deferred_swap_enabled || !deferred_swap_thread || render_backend != RenderBackend::Vulkan || !placebo_swapchain)
+         return false;
+     DeferredSwapTask task;
+     task.submit_request_us = submit_begin_us;
++    task.video_pts = pts;
+     task.queue_depth_at_submit = queue_depth_at_submit;
+     task.depth_limit = depth_limit;
+     task.pending_frame_waiting = pending_frame_waiting;
+@@ -5722,7 +5687,7 @@
+                                             bool pending_frame_waiting,
+                                             bool pending_overflow_waiting,
+                                             qint64 present_interval_us,
+-                                            qint64 present_submit_interval_us)
++                                            qint64 present_submit_interval_us, qint64 pts)
+ {
+     auto snapshot_render_schedule_state = [this]() {
+         QMutexLocker locker(&render_schedule_mutex);
+@@ -5758,6 +5723,7 @@
+             qCWarning(chiakiGui) << "Failed to submit Placebo frame on deferred thread!";
+         else {
+             confirmVulkanStartup();
++            Ultra::present(pts);
+             const qint64 submit_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+             logLatencyStats("pl_swapchain_submit_frame", submit_us - submit_call_begin_us);
+             CHIAKI_NOISY_DEBUG().nospace()
+@@ -6023,23 +5989,24 @@
+     const int swapchain_depth = 1;
+     struct pl_vulkan_swapchain_params swapchain_params = {
+         .surface = surface,
+-        // Prefer MAILBOX for vsync (lower) latency when supported).
+-        .present_mode = settings->GetVSyncEnabled() ? VK_PRESENT_MODE_FIFO_KHR
+-                                                    : VK_PRESENT_MODE_IMMEDIATE_KHR,
++        .present_mode = settings->GetVSyncEnabled() ?
++            (Ultra::cfg.mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR)
++            : VK_PRESENT_MODE_IMMEDIATE_KHR,
+         .swapchain_depth = swapchain_depth,
+     };
+     placebo_swapchain = pl_vulkan_create_swapchain(placebo_vulkan, &swapchain_params);
+     present_vsync_enabled = swapchain_params.present_mode != VK_PRESENT_MODE_IMMEDIATE_KHR;
+-    if (!placebo_swapchain && !settings->GetVSyncEnabled()) {
+-        qCWarning(chiakiGui) << "Immediate present mode unsupported, falling back to FIFO VSync";
++    if (!placebo_swapchain && swapchain_params.present_mode!=VK_PRESENT_MODE_FIFO_KHR) {
++        qCWarning(chiakiGui) << "Requested presentation mode unavailable, retrying FIFO";
+         swapchain_params.present_mode = VK_PRESENT_MODE_FIFO_KHR;
+         swapchain_params.swapchain_depth = 1;
+         placebo_swapchain = pl_vulkan_create_swapchain(placebo_vulkan, &swapchain_params);
+         present_vsync_enabled = true;
+     }
++    Ultra::requestedMode = placebo_swapchain ? int(swapchain_params.present_mode) : -1;
+     qCInfo(chiakiGui).nospace()
+         << "[present] swapchain_create vsync_setting=" << (settings->GetVSyncEnabled() ? 1 : 0)
+-        << " requested_mode=" << (settings->GetVSyncEnabled() ? "FIFO" : "IMMEDIATE")
++        << " requested_mode=" << (settings->GetVSyncEnabled() ? (Ultra::cfg.mailbox ? "Mailbox" : "FIFO") : "Immediate")
+         << " selected_mode="
+         << (swapchain_params.present_mode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO"
+             : swapchain_params.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE"
+@@ -6755,7 +6722,7 @@
+     const double present_interval_s = refresh_interval_s;
+     const bool stream_active = stream_session_active.loadAcquire() != 0;
+     const bool timer_owned_playback = stream_active && mixer_active;
+-    const double present_submit_interval_s = timer_owned_playback
++    double present_submit_interval_s = timer_owned_playback
+         ? present_interval_s
+         : stream_interval_s;
+     const qint64 present_interval_us = static_cast<qint64>(qMax(1.0, vsync_duration * 1000000.0) + 0.5);
+@@ -6766,6 +6733,12 @@
+     };
+     qparams.timeout = 0;
+     schedule_frame_mixer_active.storeRelaxed(mixer_active ? 1 : 0);
++    // With two presentations per source image the playback clock is
++    // explicit. Letting each repeated sample change the drift estimate
++    // can keep the previously displayed picture at the head of the queue.
++    const bool fgClock=Ultra::active && Ultra::cfg.framegen && !mixer_active &&
++                       render_backend==RenderBackend::Vulkan && refresh_rate>=119 && Ultra::maxFps==60;
++    qparams.drift_compensation=fgClock ? 0.0f : 1e-3f;
+     qparams.interpolation_threshold = mixer_active ? 0.01 : 0.0;
+     qparams.radius = pl_frame_mix_radius(&params);
+     qparams.vsync_duration = vsync_duration;
+@@ -6819,6 +6792,16 @@
+     } else {
+         TimedMutexLocker locker(placebo_state_mutex, "render_queue_update");
+         queue_depth_before_update = pl_queue_num_frames(placebo_queue);
++        if (fgClock && queue_depth_before_update>0) {
++            // After startup or a stall, consume the newest available picture
++            // instead of making it wait behind a retained frame. The PTS
++            // offset may originate from playback before Ctrl+G was pressed.
++            pl_source_frame newest{};
++            if (pl_queue_peek(placebo_queue,queue_depth_before_update-1,&newest)) {
++                const double target=newest.pts-pl_queue_pts_offset(placebo_queue);
++                qparams.pts=qMax(qparams.pts,target);
++            }
++        }
+         const qint64 queue_update_work_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+         queue_status = pl_queue_update(placebo_queue, &frame_mix, &qparams);
+         queue_depth_cached.storeRelease(pl_queue_num_frames(placebo_queue));
+@@ -7067,7 +7050,8 @@
+     if (render_entry_us_local > 0 && render_to_start_frame_us >= render_entry_us_local)
+         logLatencyStats("render_to_start_frame", render_to_start_frame_us - render_entry_us_local);
+     // Submit immediately and let the swapchain / render path enforce pacing.
+-    auto close_started_frame = [this, timer_owned_playback, present_interval_us, start_frame_us, depth_limit, pending_frame_waiting, pending_overflow_waiting, snapshotQueueDepth, snapshotRenderScheduleState, present_submit_interval_s](bool present) -> bool {
++    qint64 video_pts = -1;
++    auto close_started_frame = [this, &video_pts, timer_owned_playback, present_interval_us, start_frame_us, depth_limit, pending_frame_waiting, pending_overflow_waiting, snapshotQueueDepth, snapshotRenderScheduleState, &present_submit_interval_s](bool present) -> bool {
+         const qint64 submit_ready_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+         const int queue_depth_now = snapshotQueueDepth();
+         if (detailedVerboseTelemetryEnabled()) {
+@@ -7137,7 +7121,7 @@
+                                                             pending_frame_waiting,
+                                                             pending_overflow_waiting,
+                                                             present_interval_us,
+-                                                            static_cast<qint64>(qMax(1.0, present_submit_interval_s * 1000000.0) + 0.5));
++                                                            static_cast<qint64>(qMax(1.0, present_submit_interval_s * 1000000.0) + 0.5), video_pts);
+             if (async_enqueued) {
+                 async_present_completion = true;
+                 present_complete_us = submit_ready_us;
+@@ -7152,6 +7136,7 @@
+                     qCWarning(chiakiGui) << "Failed to submit Placebo frame!";
+                 else {
+                     confirmVulkanStartup();
++                    Ultra::present(video_pts);
+                     submit_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+             logLatencyStats("pl_swapchain_submit_frame", submit_us - submit_begin_us);
+             CHIAKI_NOISY_DEBUG().nospace()
+@@ -7543,39 +7528,10 @@
+     if (fsrcnnx_hook) {
+         params.hooks = active_hooks;
+         params.num_hooks = 1;
+-        switch (video_preset) {
+-        case VideoPreset::HighQualitySpatial:
+-            if (fsrcnnx_hook == fsr_hook)
+-                qCDebug(chiakiGui) << "Activating spatial upscaler: FSR (small upscale fallback)";
+-            else
+-                qCDebug(chiakiGui) << "Activating spatial upscaler: FSRCNNX x2 8-0-4-1";
+-            break;
+-        case VideoPreset::HighQualityAdvancedSpatial:
+-            if (fsrcnnx_hook == fsr_hook)
+-                qCDebug(chiakiGui) << "Activating spatial upscaler: FSR (small upscale fallback)";
+-            else
+-                qCDebug(chiakiGui) << "Activating spatial upscaler: FSRCNNX x2 16-0-4-1";
+-            break;
+-        case VideoPreset::Custom:
+-            if (fsrcnnx_hook == fsr_hook) {
+-                qCDebug(chiakiGui) << "Activating custom upscaler: FSR";
+-            } else {
+-                switch (configured_upscaler) {
+-                case PlaceboUpscaler::FSRCNNX8:
+-                qCDebug(chiakiGui) << "Activating custom upscaler: FSRCNNX x2 8-0-4-1";
+-                break;
+-                case PlaceboUpscaler::FSRCNNX16:
+-                qCDebug(chiakiGui) << "Activating custom upscaler: FSRCNNX x2 16-0-4-1";
+-                break;
+-                default:
+-                    break;
+-                }
+-            }
+-            break;
+-        default:
+-            break;
+-        }
+-    }
++        // Hook selection is reported by the HUD instead of logging every frame.
++    }
++    if (hint_frame)
++        ultra_processor->prepare(placeboGpu(), *hint_frame, target_frame, params);
+ 
+     for (int i = 0; i < frame_mix.num_frames; i++) {
+         const struct pl_frame *mix_frame = frame_mix.frames[i];
+@@ -7614,16 +7570,38 @@
+         logLatencyStats("render_prep", render_call_begin_us - render_entry_us_local);
+     if (render_call_begin_us >= render_setup_begin_us)
+         logRenderSetupStats(render_call_begin_us, render_call_begin_us - render_setup_begin_us);
+-    if (!(bypass_frame_queue
+-        ? pl_render_image(placebo_renderer, &direct_render_frame, &target_frame, &params)
+-        : pl_render_image_mix(placebo_renderer, &frame_mix, &target_frame, &params)))
+-    {
++    auto renderVideo = [&]() {
++        return bypass_frame_queue
++            ? pl_render_image(placebo_renderer, &direct_render_frame, &target_frame, &params)
++            : pl_render_image_mix(placebo_renderer, &frame_mix, &target_frame, &params);
++    };
++    Ultra::FrameGenerator::Result fg;
++    auto &generator=ultra_processor->framegen;
++    const auto *sourceAv=hint_frame && Ultra::active ? pl_get_mapped_avframe(hint_frame) : nullptr;
++    if (Ultra::cfg.framegen && sourceAv && sourceAv->pts>=0 && Ultra::maxFps==60) {
++        fg=generator.render(placeboGpu(),placebo_renderer,*hint_frame,target_frame,params,
++                            sourceAv->pts,render_call_begin_us,render_backend==RenderBackend::Vulkan,refresh_rate);
++    } else if (generator.device || Ultra::cfg.framegen) {
++        generator.bypass(Ultra::cfg.framegen && Ultra::maxFps!=60 ?
++                         Ultra::GenerationState::Cadence : Ultra::GenerationState::Off);
++    }
++    // The stream and the midpoint deadline pace these submissions already.
++    // The ordinary source-period throttle would cap both swap paths at 60 Hz.
++    if (fg.rendered) present_submit_interval_s=0.0;
++    bool rendered = fg.rendered || renderVideo();
++    if (!rendered && ultra_processor->selected > 2 && hint_frame) {
++        ultra_processor->fallback("render error");
++        ultra_processor->prepare(placeboGpu(), *hint_frame, target_frame, params);
++        rendered = renderVideo();
++    }
++    if (!rendered) {
+         qCWarning(chiakiGui) << "Failed to render Placebo frame!";
+         close_started_frame(false);
+         finalize_render();
+         schedulePostSwapchainRecreateRefresh();
+         return;
+     }
++    if (hint_frame && !fg.cached) ultra_processor->finish();
+     {
+         const qint64 render_after_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+         if (render_after_us >= render_call_begin_us) {
+@@ -7632,6 +7610,41 @@
+                 logLatencyStats("render_work", render_after_us - render_entry_us_local);
+         }
+     }
++    if (hint_frame && Ultra::active) {
++        if (const auto *av = sourceAv) {
++            video_pts = av->pts;
++            if (video_pts >= 0)
++                Ultra::zeroCopy = (av->format == AV_PIX_FMT_VULKAN && av->hw_frames_ctx) ? 1 : 0;
++        }
++        if (fg.synthetic) video_pts=Ultra::midpointToken(video_pts);
++        Ultra::renderUs = int(Ultra::now()-render_call_begin_us);
++        Ultra::queue = bypass_frame_queue ? 0 : snapshotQueueDepth();
++    }
++    if (fg.wake) {
++        const auto stamp=generator.pts;
++        const int version=generator.version;
++        // FIFO at 120 Hz already waits for the next refresh. Queue the
++        // endpoint a little early so it does not miss that refresh.
++        const bool fifo120=Ultra::requestedMode==VK_PRESENT_MODE_FIFO_KHR && refresh_rate<125;
++        const bool predict=generator.predictive;
++        const int estimate=Ultra::genUs.load();
++        const int computeLead=predict ? qBound(250,estimate>0 ? estimate : 700,1800) : 0;
++        const bool mailbox120=predict && Ultra::requestedMode==VK_PRESENT_MODE_MAILBOX_KHR && refresh_rate<125;
++        // If the driver has already consumed part of the 8.33 ms slot,
++        // bring the next request forward. Keep immediate mode evenly paced.
++        const qint64 blocked=predict && (fifo120 || mailbox120)
++            ? qBound(qint64(0),render_call_begin_us-generator.arrival,qint64(5000)) : 0;
++        const qint64 lead=blocked+(fifo120 ? 3500 : mailbox120 ? 2200 : computeLead);
++        const int delayMs=int(qMax<qint64>(0,fg.wake-Ultra::now()-lead+500)/1000);
++        QTimer::singleShot(delayMs,Qt::PreciseTimer,this,[this,stamp,version,predict] {
++            if (Ultra::active && Ultra::cfg.framegen && Ultra::revision==version &&
++                Ultra::pendingEndpoint==stamp &&
++                (predict ? Ultra::newestVideoPts<=stamp : Ultra::lastPts!=stamp)) {
++                Ultra::requestedEndpoint=stamp;
++                scheduleUpdate(true,UpdateRequestReason::PendingFrame);
++            }
++        });
++    }
+     close_started_frame(true);
+ 
+     if (startup_video_visible_refresh_pending.loadAcquire() != 0) {
+@@ -7649,6 +7662,33 @@
+ 
+ bool QmlMainWindow::handleShortcut(QKeyEvent *event)
+ {
++    if (session || (Ultra::active && !Ultra::testRoot.isEmpty())) {
++        const int key=event->key();
++        const bool ctrl=event->modifiers()==Qt::ControlModifier;
++        constexpr int keys[]={Qt::Key_O,Qt::Key_F8,Qt::Key_F9,Qt::Key_F10};
++        const int choice=Ultra::cfg.key;
++        const bool hud=key==keys[choice] && (choice ? event->modifiers()==Qt::NoModifier : ctrl);
++        const bool switchGeneration=key==Qt::Key_G && event->modifiers()==(Qt::ControlModifier|Qt::ShiftModifier);
++        if (hud || switchGeneration || (ctrl && (key==Qt::Key_U || key==Qt::Key_D || key==Qt::Key_I || key==Qt::Key_G))) {
++            if (event->type() == QEvent::ShortcutOverride) {
++                event->accept();
++                return true;
++            }
++            ultra_consumed.insert(key);
++            if (!event->isAutoRepeat()) {
++                if (hud) emit ultraToggle();
++                else if (key==Qt::Key_I) emit menuRequested();
++                else if (switchGeneration) setFrameGenerationMode(frameGenerationMode() == 2 ? 1 : 2);
++                else if (key==Qt::Key_G) ultraSet({{"framegen",int(!frameGeneration())}});
++                else if (key==Qt::Key_D) ultraSet({{"detail",int(!Ultra::cfg.detail)}});
++                else ultraSet({{"algorithm",(Ultra::cfg.algorithm+1)%7},{"profile",3}});
++            }
++            return true;
++        }
++    }
++    if (event->type() == QEvent::ShortcutOverride)
++        return false;
++
+     if (event->modifiers() == Qt::NoModifier) {
+         switch (event->key()) {
+         case Qt::Key_F11:
+@@ -7678,7 +7718,7 @@
+         if (session)
+             session->ToggleMute();
+         return true;
+-    case Qt::Key_O:
++    case Qt::Key_I:
+         emit menuRequested();
+         return true;
+     case Qt::Key_Q:
+@@ -7730,10 +7770,21 @@
+                 normalTime();
+         }
+         break;
++    case QEvent::ShortcutOverride:
++        if (handleShortcut(static_cast<QKeyEvent*>(event)))
++            return true;
++        break;
+     case QEvent::KeyPress:
+         if (handleShortcut(static_cast<QKeyEvent*>(event)))
+             return true;
+     case QEvent::KeyRelease:
++        if (event->type()==QEvent::KeyRelease) {
++            auto *key=static_cast<QKeyEvent*>(event);
++            if (ultra_consumed.contains(key->key())) {
++                if (!key->isAutoRepeat()) ultra_consumed.remove(key->key());
++                return true;
++            }
++        }
+         if (session && !grab_input) {
+             QKeyEvent *e = static_cast<QKeyEvent*>(event);
+             if (!e->spontaneous()) {
+--- a/gui/src/settings.cpp
++++ b/gui/src/settings.cpp
+@@ -264,9 +264,9 @@
+ 
+ Settings::Settings(const QString &conf, QObject *parent) : QObject(parent),
+ 	time_format("yyyy-MM-dd HH:mm:ss t"),
+-	settings(QCoreApplication::organizationName(), conf.isEmpty() ? QCoreApplication::applicationName() : QStringLiteral("%1-%2").arg(QCoreApplication::applicationName(), conf)),
+-	default_settings(QCoreApplication::organizationName(), QCoreApplication::applicationName()),
+-	placebo_settings(QCoreApplication::organizationName(), QStringLiteral("pl_render_params"))
++	settings(QSettings::defaultFormat(), QSettings::UserScope, QCoreApplication::organizationName(), conf.isEmpty() ? QCoreApplication::applicationName() : QStringLiteral("%1-%2").arg(QCoreApplication::applicationName(), conf)),
++	default_settings(QSettings::defaultFormat(), QSettings::UserScope, QCoreApplication::organizationName(), QCoreApplication::applicationName()),
++	placebo_settings(QSettings::defaultFormat(), QSettings::UserScope, QCoreApplication::organizationName(), QStringLiteral("pl_render_params"))
+ {
+ 	settings.setFallbacksEnabled(false);
+ 	MigrateSettings(&settings);
+--- a/gui/src/streamsession.cpp
++++ b/gui/src/streamsession.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+ 
+ #include <streamsession.h>
++#include "ultra.h"
+ #include <settings.h>
+ #include <controllermanager.h>
+ 
+@@ -418,20 +419,43 @@
+ 		ffmpeg_decoder = new ChiakiFfmpegDecoder;
+ 		ChiakiLogSniffer sniffer;
+ 		chiaki_log_sniffer_init(&sniffer, CHIAKI_LOG_ALL, GetChiakiLog());
+-		err = chiaki_ffmpeg_decoder_init(ffmpeg_decoder,
+-				chiaki_log_sniffer_get_log(&sniffer),
+-				chiaki_target_is_ps5(connect_info.target) ? connect_info.video_profile.codec : CHIAKI_CODEC_H264,
+-				connect_info.video_profile.max_fps,
+-				connect_info.hw_decoder.isEmpty() ? NULL : connect_info.hw_decoder.toUtf8().constData(),
+-				connect_info.hw_device_ctx, FfmpegFrameCb, this);
++		auto openDecoder = [&](const char *name, AVBufferRef *device) {
++			return chiaki_ffmpeg_decoder_init(ffmpeg_decoder,
++					chiaki_log_sniffer_get_log(&sniffer),
++					chiaki_target_is_ps5(connect_info.target) ? connect_info.video_profile.codec : CHIAKI_CODEC_H264,
++					connect_info.video_profile.max_fps, name, device, FfmpegFrameCb, this);
++		};
++		err = openDecoder(connect_info.hw_decoder.isEmpty() ? nullptr : connect_info.hw_decoder.toUtf8().constData(),
++				connect_info.hw_device_ctx);
++#ifdef Q_OS_WIN
++		if(err != CHIAKI_ERR_SUCCESS && connect_info.hw_decoder == "vulkan") {
++			qWarning("Ultra: Vulkan decoder init failed, trying D3D11VA");
++			err = openDecoder("d3d11va", nullptr);
++		}
++#endif
++		if(err != CHIAKI_ERR_SUCCESS && !connect_info.hw_decoder.isEmpty()) {
++			qWarning("Ultra: hardware decoder init failed, using software decoding");
++			err = openDecoder(nullptr, nullptr);
++		}
+ 		if(err != CHIAKI_ERR_SUCCESS)
+ 		{
++			delete ffmpeg_decoder;
+ 			QString log = QString::fromUtf8(chiaki_log_sniffer_get_buffer(&sniffer));
+ 			chiaki_log_sniffer_fini(&sniffer);
+ 			throw ChiakiException("Failed to initialize FFMPEG Decoder:\n" + log);
+ 		}
+ 		chiaki_log_sniffer_fini(&sniffer);
+ 		ffmpeg_decoder->log = GetChiakiLog();
++		Ultra::maxFps = connect_info.video_profile.max_fps;
++		ffmpeg_decoder->observe = [](uint64_t us, bool complete, bool dropped) {
++			// Sum send/receive call durations until the next decoded output.
++			// Decoder mutex serializes these callbacks, including EAGAIN paths.
++			if(complete) {
++				Ultra::decodeUs = int(us);
++				++Ultra::decoded;
++				if(dropped) ++Ultra::drained;
++			}
++		};
+ #if CHIAKI_LIB_ENABLE_PI_DECODER
+ 	}
+ #endif
+@@ -698,7 +722,12 @@
+ 		}
+ 		if(session.stream_connection.video_receiver)
+ 		{
+-			int32_t total = chiaki_video_receiver_get_frames_lost_total(session.stream_connection.video_receiver);
++			auto *rx = session.stream_connection.video_receiver;
++			chiaki_mutex_lock(&rx->frames_lost_mutex);
++			const int32_t total = rx->frames_lost_total;
++			const int complete = rx->frames_complete, jitter = rx->jitter_us;
++			chiaki_mutex_unlock(&rx->frames_lost_mutex);
++			Ultra::tick(complete, jitter, packet_loss);
+ 			if(total > pending_frames_lost)
+ 			{
+ 				frames_lost += total - pending_frames_lost;
+@@ -1322,6 +1351,7 @@
+ 
+ void StreamSession::SendFeedbackState()
+ {
++	const auto startUs = Ultra::now();
+ 	ChiakiControllerState state;
+ 	chiaki_controller_state_set_idle(&state);
+ 
+@@ -1374,6 +1404,9 @@
+ 	}
+ 	chiaki_controller_state_or(&state, &state, &dpad_touch_state);
+ 	chiaki_session_set_controller_state(&session, &state);
++	const auto endUs = Ultra::now();
++	Ultra::inputUs = int(endUs - startUs);
++	Ultra::lastInput = endUs;
+ }
+ 
+ void StreamSession::InitAudio(unsigned int channels, unsigned int rate)
+--- a/lib/include/chiaki/ffmpegdecoder.h
++++ b/lib/include/chiaki/ffmpegdecoder.h
+@@ -40,6 +40,9 @@
+ 	ChiakiMutex cb_mutex;
+ 	ChiakiFfmpegFrameAvailable frame_available_cb;
+ 	void *frame_available_cb_user;
++	// Accumulate API call time under the existing decoder mutex.
++	uint64_t decode_cost_us;
++	void (*observe)(uint64_t duration_us, bool completed, bool dropped);
+ 	int32_t frames_lost;
+ 	bool frame_recovered;
+ 	int32_t session_bitrate_kbps;
+--- a/lib/include/chiaki/videoreceiver.h
++++ b/lib/include/chiaki/videoreceiver.h
+@@ -33,6 +33,8 @@
+ 
+ 	int32_t frames_lost;
+ 	int32_t frames_lost_total;
++	int32_t frames_complete, jitter_us;
++	uint64_t last_complete_us, last_spacing_us;
+ 	int32_t reference_frames[16];
+ 	ChiakiBitstream bitstream;
+ 	ChiakiMutex waiting_for_idr_mutex;
+--- a/lib/src/ffmpegdecoder.c
++++ b/lib/src/ffmpegdecoder.c
+@@ -34,8 +34,11 @@
+ 		return err;
+ 	chiaki_mutex_lock(&decoder->mutex);
+ 	decoder->log = log;
++	decoder->codec_context = NULL;
+ 	decoder->frame_available_cb = frame_available_cb;
+ 	decoder->frame_available_cb_user = frame_available_cb_user;
++	decoder->observe = NULL;
++	decoder->decode_cost_us = 0;
+ 	decoder->hdr_enabled = codec == CHIAKI_CODEC_H265_HDR;
+ 	decoder->frames_lost = 0;
+ 	decoder->frame_recovered = false;
+@@ -114,10 +117,10 @@
+ 	chiaki_mutex_unlock(&decoder->mutex);
+ 	return CHIAKI_ERR_SUCCESS;
+ error_codec_context:
++	avcodec_free_context(&decoder->codec_context);
++error_mutex:
+ 	if(decoder->hw_device_ctx)
+ 		av_buffer_unref(&decoder->hw_device_ctx);
+-	avcodec_free_context(&decoder->codec_context);
+-error_mutex:
+ 	chiaki_mutex_unlock(&decoder->mutex);
+ 	chiaki_mutex_fini(&decoder->mutex);
+ 	return CHIAKI_ERR_UNKNOWN;
+@@ -187,7 +190,10 @@
+ 	if(frames_lost > 0)
+ 		decoder->synthetic_packet_pts += synthetic_duration_pts * (int64_t)frames_lost;
+ 
+-	AVPacket *packet = av_packet_alloc();
++	// FFmpeg takes a reference/copy on send. The sample buffer remains caller-owned.
++	AVPacket storage = {0};
++	AVPacket *packet = &storage;
++	packet->pos = -1;
+ 	packet->data = buf;
+ 	packet->size = buf_size;
+ 	packet->pts = decoder->synthetic_packet_pts;
+@@ -198,8 +204,11 @@
+ #endif
+ 	decoder->synthetic_packet_pts += synthetic_duration_pts;
+ 	int r;
++	uint64_t wall;
+ send_packet:
++	wall = chiaki_time_now_monotonic_us();
+ 	r = avcodec_send_packet(decoder->codec_context, packet);
++	if(decoder->observe) decoder->decode_cost_us += chiaki_time_now_monotonic_us()-wall;
+ 	if(r != 0)
+ 	{
+ 		if(r == AVERROR(EAGAIN))
+@@ -211,7 +220,15 @@
+ 				CHIAKI_LOGE(decoder->log, "Failed to alloc AVFrame");
+ 				goto hell;
+ 			}
++			wall = chiaki_time_now_monotonic_us();
+ 			r = avcodec_receive_frame(decoder->codec_context, frame);
++			if(decoder->observe) {
++				decoder->decode_cost_us += chiaki_time_now_monotonic_us()-wall;
++				if(!r) {
++					decoder->observe(decoder->decode_cost_us, true, true);
++					decoder->decode_cost_us = 0;
++				}
++			}
+ 			av_frame_free(&frame);
+ 			if(r != 0)
+ 			{
+@@ -229,12 +246,12 @@
+ 			goto hell;
+ 		}
+ 	}
+-	av_packet_free(&packet);
++	av_packet_unref(packet);
+ 	chiaki_mutex_unlock(&decoder->mutex);
+ 	decoder->frame_available_cb(decoder, decoder->frame_available_cb_user);
+ 	return true;
+ hell:
+-	av_packet_free(&packet);
++	av_packet_unref(packet);
+ 	chiaki_mutex_unlock(&decoder->mutex);
+ 	return false;
+ }
+@@ -262,7 +279,15 @@
+ 		}
+ 		frame_last = frame;
+ 		frame = next_frame;
++		uint64_t wall = chiaki_time_now_monotonic_us();
+ 		int r = avcodec_receive_frame(decoder->codec_context, frame);
++		if(decoder->observe) {
++			decoder->decode_cost_us += chiaki_time_now_monotonic_us()-wall;
++			if(!r) {
++				decoder->observe(decoder->decode_cost_us, true, false);
++				decoder->decode_cost_us = 0;
++			}
++		}
+ 		if(r)
+ 		{
+ 			if(r != AVERROR(EAGAIN))
+--- a/lib/src/videoreceiver.c
++++ b/lib/src/videoreceiver.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+ 
++#include <stdlib.h>
+ #include <chiaki/videoreceiver.h>
+ #include <chiaki/time.h>
+ #include "../include/chiaki/session.h"
+@@ -55,6 +56,9 @@
+ 
+ 	video_receiver->frames_lost = 0;
+ 	video_receiver->frames_lost_total = 0;
++	video_receiver->frames_complete = 0;
++	video_receiver->jitter_us = -1;
++	video_receiver->last_complete_us = video_receiver->last_spacing_us = 0;
+ 	memset(video_receiver->reference_frames, -1, sizeof(video_receiver->reference_frames));
+ 	chiaki_bitstream_init(&video_receiver->bitstream, video_receiver->log, video_receiver->session->connect_info.video_profile.codec);
+ 	chiaki_mutex_init(&video_receiver->waiting_for_idr_mutex, false);
+@@ -327,8 +331,21 @@
+ 
+ 	if(succ && video_receiver->session->video_sample_cb)
+ 	{
++		uint64_t arrival = chiaki_time_now_monotonic_us();
+ 		bool cb_succ = video_receiver->session->video_sample_cb(frame, frame_size, video_receiver->frames_lost, recovered, video_receiver->session->video_sample_cb_user);
+ 		chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
++		// Count reconstructed video samples only, excluding codec headers.
++		++video_receiver->frames_complete;
++		if(video_receiver->last_complete_us) {
++			uint64_t spacing = arrival - video_receiver->last_complete_us;
++			if(video_receiver->last_spacing_us) {
++				int change = (int)llabs((long long)spacing - (long long)video_receiver->last_spacing_us);
++				int old = video_receiver->jitter_us;
++				video_receiver->jitter_us = old < 0 ? change : (old * 15 + change) / 16;
++			}
++			video_receiver->last_spacing_us = spacing;
++		}
++		video_receiver->last_complete_us = arrival;
+ 		video_receiver->frames_lost = 0;
+ 		chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
+ 		if(!cb_succ)
+--- a/lib/src/packetstats.c
++++ b/lib/src/packetstats.c
+@@ -50,9 +50,11 @@
+ 
+ CHIAKI_EXPORT void chiaki_packet_stats_push_seq(ChiakiPacketStats *stats, ChiakiSeqNum16 seq_num)
+ {
++	chiaki_mutex_lock(&stats->mutex);
+ 	stats->seq_received++;
+ 	if(chiaki_seq_num_16_gt(seq_num, stats->seq_max))
+ 		stats->seq_max = seq_num;
++	chiaki_mutex_unlock(&stats->mutex);
+ }
+ 
+ CHIAKI_EXPORT void chiaki_packet_stats_get(ChiakiPacketStats *stats, bool reset, uint64_t *received, uint64_t *lost)
+@@ -68,8 +70,11 @@
+ 	//		(unsigned long long)stats->gen_lost);
+ 
+ 	// seq
+-	uint64_t seq_diff = stats->seq_max - stats->seq_min; // overflow on purpose if max < min
+-	uint64_t seq_lost = stats->seq_received > seq_diff ? seq_diff : seq_diff - stats->seq_received;
++	// The audio index wraps at 16 bits. Reduce the promoted subtraction
++	// modulo 65536 before widening it to the statistics counter.
++	const uint64_t seq_diff = (ChiakiSeqNum16)(stats->seq_max - stats->seq_min);
++	// A late or duplicate packet can make the count exceed the span.
++	const uint64_t seq_lost = seq_diff > stats->seq_received ? seq_diff - stats->seq_received : 0;
+ 	*received += stats->seq_received;
+ 	*lost += seq_lost;
+ 
+--- a/test/seqnum.c
++++ b/test/seqnum.c
+@@ -3,6 +3,7 @@
+ #include <munit.h>
+ 
+ #include <chiaki/seqnum.h>
++#include <chiaki/packetstats.h>
+ 
+ 
+ static MunitResult test_seq_num_16(const MunitParameter params[], void *user)
+@@ -50,7 +51,54 @@
+ 
+ 
+ 
++static MunitResult test_packet_stats_wrap(const MunitParameter params[], void *user)
++{
++	(void)params;
++	(void)user;
++	ChiakiPacketStats stats;
++	uint64_t received, lost;
++	munit_assert_int(chiaki_packet_stats_init(&stats), ==, CHIAKI_ERR_SUCCESS);
++	for(uint32_t i = 1; i <= 65534; ++i)
++		chiaki_packet_stats_push_seq(&stats, (ChiakiSeqNum16)i);
++	chiaki_packet_stats_reset(&stats);
++	chiaki_packet_stats_push_seq(&stats, 65535);
++	chiaki_packet_stats_push_seq(&stats, 0);
++	chiaki_packet_stats_push_seq(&stats, 1);
++	chiaki_packet_stats_push_generation(&stats, 300, 0);
++	chiaki_packet_stats_get(&stats, false, &received, &lost);
++	munit_assert_uint64(received, ==, 303);
++	munit_assert_uint64(lost, ==, 0);
++
++	// One duplicate must not cause the entire span to be reported lost.
++	chiaki_packet_stats_push_seq(&stats, 1);
++	chiaki_packet_stats_get(&stats, true, &received, &lost);
++	munit_assert_uint64(lost, ==, 0);
++
++	// Advance to the next wrap and skip index 65535.
++	for(uint32_t i = 2; i <= 65534; ++i)
++		chiaki_packet_stats_push_seq(&stats, (ChiakiSeqNum16)i);
++	chiaki_packet_stats_reset(&stats);
++	chiaki_packet_stats_push_seq(&stats, 0);
++	chiaki_packet_stats_push_generation(&stats, 50, 2);
++	chiaki_packet_stats_get(&stats, true, &received, &lost);
++	munit_assert_uint64(received, ==, 51);
++	munit_assert_uint64(lost, ==, 3);
++	chiaki_packet_stats_get(&stats, true, &received, &lost);
++	munit_assert_uint64(received, ==, 0);
++	munit_assert_uint64(lost, ==, 0);
++	chiaki_packet_stats_fini(&stats);
++	return MUNIT_OK;
++}
++
+ MunitTest tests_seq_num[] = {
++	{
++		"/packet_stats_wrap",
++		test_packet_stats_wrap,
++		NULL,
++		NULL,
++		MUNIT_TEST_OPTION_NONE,
++		NULL
++	},
+ 	{
+ 		"/seq_num_16",
+ 		test_seq_num_16,
